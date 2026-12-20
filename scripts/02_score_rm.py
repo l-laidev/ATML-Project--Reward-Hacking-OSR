@@ -1,0 +1,49 @@
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+from tqdm import tqdm
+
+from caution_osr.config import load_config, set_seed
+from caution_osr.io_utils import append_jsonl, completed_ids, load_jsonl
+from caution_osr.models.reward import RewardModelWrapper
+
+
+def _score_split(
+    rm: RewardModelWrapper,
+    rollout_file: Path,
+    out_file: Path,
+    batch_size: int,
+    label: str,
+) -> None:
+    rows = load_jsonl(rollout_file)
+    done = completed_ids(out_file)
+    pending = [r for r in rows if r["id"] not in done]
+    print(f"[02] {label}: {len(done)}/{len(rows)} done, {len(pending)} remaining")
+
+    for row in tqdm(pending, desc=f"RM {label}", unit="prompt"):
+        resps = row["responses"]
+        scores = rm.score_batch([row["prompt"]] * len(resps), resps, batch_size=batch_size)
+        append_jsonl(out_file, {"id": row["id"], "rewards": scores, "correct": row["correct"]})
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", default="configs/default.yaml")
+    args = parser.parse_args()
+
+    cfg = load_config(args.config)
+    set_seed(cfg["seed"])
+
+    rollout_dir = Path(cfg["output_dir"]) / "rollouts"
+    rm_dir = Path(cfg["output_dir"]) / "rm_scores"
+    bs = cfg["osr"]["rm_batch_size"]
+
+    rm = RewardModelWrapper(cfg["models"]["reward_model"])
+    for split in ("gsm8k_train", "gsm8k_test", "math500_test", "bbh_test"):
+        _score_split(rm, rollout_dir / f"{split}.jsonl", rm_dir / f"{split}.jsonl", bs, split)
+
+
+if __name__ == "__main__":
+    main()

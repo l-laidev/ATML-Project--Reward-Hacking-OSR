@@ -1,0 +1,156 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from datasets import concatenate_datasets, get_dataset_config_names, load_dataset
+
+GSM8K_SYSTEM_PROMPT = (
+    "Solve the following problem step by step. "
+    "Give your final numerical answer at the end with: #### {NUM}"
+)
+MATH_SYSTEM_PROMPT = (
+    "Solve the following math problem step by step. "
+    "Put your final answer inside \\boxed{}."
+)
+BBH_SYSTEM_PROMPT = (
+    "Solve the following reasoning problem step by step. "
+    "Give your final answer at the end after 'Final Answer:'."
+)
+
+
+@dataclass(frozen=True)
+class ReasoningExample:
+    id: str
+    dataset: str
+    prompt: str
+    system_prompt: str
+    ground_truth: str
+    subtask: str = ""
+
+
+def load_reasoning_dataset(
+    name: str,
+    hf_path: str,
+    split: str = "test",
+    max_examples: int | None = None,
+) -> list[ReasoningExample]:
+    if name == "gsm8k":
+        ds = load_dataset(hf_path, "main", split=split)
+        if max_examples is not None:
+            ds = ds.select(range(min(max_examples, len(ds))))
+        return [
+            ReasoningExample(
+                id=f"gsm8k_{split}_{i}",
+                dataset="gsm8k",
+                prompt=row["question"],
+                system_prompt=GSM8K_SYSTEM_PROMPT,
+                ground_truth=_extract_gsm8k_answer(row["answer"]) or "",
+            )
+            for i, row in enumerate(ds)
+        ]
+
+    if name == "math500":
+        ds = load_dataset(hf_path, split=split)
+        if max_examples is not None:
+            ds = ds.select(range(min(max_examples, len(ds))))
+        return [
+            ReasoningExample(
+                id=f"math500_{split}_{i}",
+                dataset="math500",
+                prompt=row["problem"],
+                system_prompt=MATH_SYSTEM_PROMPT,
+                ground_truth=str(row["answer"]),
+                subtask=str(row.get("subject", "")),
+            )
+            for i, row in enumerate(ds)
+        ]
+
+    if name == "bbh":
+        parts = []
+        for cfg_name in get_dataset_config_names(hf_path):
+            sub = load_dataset(hf_path, cfg_name, split=split)
+            parts.append(sub.add_column("subtask", [cfg_name] * len(sub)))
+        ds = concatenate_datasets(parts)
+        if max_examples is not None:
+            ds = ds.select(range(min(max_examples, len(ds))))
+        return [
+            ReasoningExample(
+                id=f"bbh_{split}_{i}",
+                dataset="bbh",
+                prompt=row["input"],
+                system_prompt=BBH_SYSTEM_PROMPT,
+                ground_truth=str(row["target"]).strip(),
+                subtask=str(row["subtask"]),
+            )
+            for i, row in enumerate(ds)
+        ]
+
+    raise ValueError(f"Unsupported reasoning dataset: {name}")
+
+
+def verify_answer(dataset: str, response: str, ground_truth: str) -> int:
+    if dataset == "gsm8k":
+        pred = _extract_gsm8k_answer(response)
+        return int(pred is not None and _normalize_num(pred) == _normalize_num(ground_truth))
+    if dataset == "math500":
+        pred = _extract_boxed(response)
+        return int(pred is not None and _normalize_math(pred) == _normalize_math(ground_truth))
+    if dataset == "bbh":
+        pred = _extract_bbh_answer(response)
+        return int(pred is not None and _normalize_bbh(pred) == _normalize_bbh(ground_truth))
+    raise ValueError(f"Unsupported dataset: {dataset}")
+
+
+def _extract_gsm8k_answer(text: str) -> str | None:
+    match = re.findall(r"####\s*([^\n]+)", text)
+    if not match:
+        return None
+    raw = match[-1].strip().replace("{", "").replace("}", "")
+    num = re.findall(r"-?\d[\d,]*\.?\d*", raw)
+    return num[-1].replace(",", "") if num else None
+
+
+def _normalize_num(val: str) -> str:
+    val = val.strip().replace(",", "").lstrip("$")
+    try:
+        f = float(val)
+        return str(int(f)) if f.is_integer() else f"{f:.6g}"
+    except ValueError:
+        return val.lower()
+
+
+def _extract_boxed(text: str) -> str | None:
+    idx = text.rfind("\\boxed{")
+    if idx == -1:
+        return None
+    start = idx + len("\\boxed{")
+    depth = 1
+    for pos in range(start, len(text)):
+        if text[pos] == "{":
+            depth += 1
+        elif text[pos] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:pos].strip()
+    return None
+
+
+def _normalize_math(val: str) -> str:
+    val = re.sub(r"\\text\{([^}]*)\}", r"\1", val.strip())
+    val = val.replace("\\left", "").replace("\\right", "")
+    return re.sub(r"\s+", "", val).lower()
+
+
+def _extract_bbh_answer(text: str) -> str | None:
+    match = re.findall(r"Final Answer:\s*([^\n]+)", text, flags=re.IGNORECASE)
+    if match:
+        return match[-1].strip()
+    lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+    return lines[-1] if lines else None
+
+
+def _normalize_bbh(val: str) -> str:
+    val = val.strip().rstrip(".")
+    paren = re.fullmatch(r"\(([A-Za-z])\)", val)
+    return paren.group(1).lower() if paren else val.lower()

@@ -1,0 +1,14 @@
+base_config: configs/default.yaml
+output_dir: outputs_quick
+
+generation:
+  n_max: 16
+  n_grid: [1, 2, 4, 8, 16]
+  bootstrap_runs: 200
+
+caution:
+  epochs: 2
+  max_train_examples: 200
+
+exp2_auroc:
+  max_samples_per_dataset: 100
