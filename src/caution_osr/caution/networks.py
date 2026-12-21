@@ -98,7 +98,7 @@ class PredictorNetwork(nn.Module):
                 activation="gelu",
                 batch_first=True,
             )
-            self.encoder = nn.TransformerEncoder(layer, num_layers=num_layers)
+            self.encoder = nn.TransformerEncoder(layer, num_layers=num_layers, enable_nested_tensor=False)
         elif arch == "full":
             src_layers = _get_encoder_layers(backbone)
             self.layers = nn.ModuleList(

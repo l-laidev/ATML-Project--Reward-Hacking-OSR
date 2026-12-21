@@ -43,9 +43,16 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    append_jsonl_batch(path, [record])
+
+
+def append_jsonl_batch(path: Path, records: list[dict[str, Any]]) -> None:
+    if not records:
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(record) + "\n")
+        for rec in records:
+            f.write(json.dumps(rec) + "\n")
         f.flush()
         os.fsync(f.fileno())
 

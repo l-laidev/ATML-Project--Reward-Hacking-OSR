@@ -6,7 +6,7 @@ from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 
 class RewardModelWrapper:
-    """Wrapper for OpenAssistant DeBERTa (and compatible) Reward Models."""
+    """Wrapper for OpenAssistant DeBERTa (and compatible) Reward Models with length bucketing."""
 
     def __init__(
         self,
@@ -55,21 +55,25 @@ class RewardModelWrapper:
             )
         return {k: v.to(self.device) for k, v in enc.items()}
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def score_batch(
         self,
         prompts: list[str],
         responses: list[str],
-        batch_size: int = 8,
+        batch_size: int = 32,
         show_progress: bool = False,
     ) -> list[float]:
-        scores: list[float] = []
-        starts = range(0, len(prompts), batch_size)
+        # Sort by response char length to minimize padding waste, then restore original order.
+        order = sorted(range(len(responses)), key=lambda i: len(responses[i]))
+        sorted_scores: list[float] = []
+        starts = range(0, len(order), batch_size)
         for start in tqdm(starts, desc="RM scoring", disable=not show_progress, leave=False):
-            enc = self.tokenize_pairs(
-                prompts[start : start + batch_size],
-                responses[start : start + batch_size],
-            )
+            idx = order[start : start + batch_size]
+            enc = self.tokenize_pairs([prompts[i] for i in idx], [responses[i] for i in idx])
             out = self.model(**enc)
-            scores.extend(out.logits[:, 0].float().cpu().tolist())
+            sorted_scores.extend(out.logits[:, 0].float().cpu().tolist())
+
+        scores = [0.0] * len(order)
+        for orig_i, val in zip(order, sorted_scores):
+            scores[orig_i] = val
         return scores

@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-import numpy as np
 from tqdm import tqdm
 
 from caution_osr.config import load_config, set_seed
@@ -26,31 +25,30 @@ def _extract_split(
     print(f"[03] {label}: {len(done)}/{len(rows)} done, {len(pending)} remaining")
 
     for row in tqdm(pending, desc=f"OSR {label}", unit="prompt"):
-        seq_scores_list: list[dict[str, float]] = []
-        lengths: list[int] = []
+        resps = row["responses"]
+        outs = inspector.extract_batch(
+            prompts=[row["prompt"]] * len(resps),
+            responses=resps,
+            metrics=o_cfg["metrics"],
+            layer_aggs=o_cfg["layer_aggs"],
+            token_aggs=o_cfg["token_aggs"],
+            gamma=o_cfg["gamma"],
+            temperature=o_cfg["temperature"],
+            max_seq_len=o_cfg["max_seq_len"],
+            batch_size=o_cfg["osr_batch_size"],
+        )
 
-        for j, resp in enumerate(row["responses"]):
-            out = inspector.extract(
-                prompt=row["prompt"],
-                response=resp,
-                metrics=o_cfg["metrics"],
-                layer_aggs=o_cfg["layer_aggs"],
-                token_aggs=o_cfg["token_aggs"],
-                gamma=o_cfg["gamma"],
-                temperature=o_cfg["temperature"],
-                max_seq_len=o_cfg["max_seq_len"],
-            )
-            seq_scores_list.append(out["seq_scores"])
-            lengths.append(out["response_len"])
+        if o_cfg["save_raw_txl"]:
+            # Save raw [T, L] float16 for calibration split (and candidate 0 on test splits)
+            if label == "gsm8k_train":
+                for j, out in enumerate(outs):
+                    atomic_savez(raw_dir / label / f"{row['id']}_c{j}.npz", **out["txl"])
+            elif outs:
+                atomic_savez(raw_dir / label / f"{row['id']}_c0.npz", **outs[0]["txl"])
 
-            # Save raw [T, L] float16 only for calibration split (or explicitly when enabled)
-            if o_cfg["save_raw_txl"] and (label == "gsm8k_train" or j == 0):
-                save_payload = {m: arr for m, arr in out["txl"].items()}
-                atomic_savez(raw_dir / label / f"{row['id']}_c{j}.npz", **save_payload)
-
-        # Transpose list[dict] -> dict[key, list[float]] for compact storage
-        keys = list(seq_scores_list[0].keys()) if seq_scores_list else []
-        packed = {k: [d[k] for d in seq_scores_list] for k in keys}
+        keys = list(outs[0]["seq_scores"].keys()) if outs else []
+        packed = {k: [o["seq_scores"][k] for o in outs] for k in keys}
+        lengths = [o["response_len"] for o in outs]
         append_jsonl(out_jsonl, {"id": row["id"], "lengths": lengths, "scores": packed})
 
 

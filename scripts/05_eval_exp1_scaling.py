@@ -12,7 +12,8 @@ from caution_osr.io_utils import atomic_write_json, load_jsonl
 from caution_osr.scaling import (
     CalibrationStats,
     compute_selection_scores,
-    evaluate_method,
+    draw_shared_bootstrap_indices,
+    evaluate_with_draws,
     paired_comparison,
 )
 from caution_osr.viz import plot_scaling_curves
@@ -79,38 +80,38 @@ def main() -> None:
         rewards, correct = _align_rm(rm_rows, ids)
         caution_u = _align_caution(c_rows, ids)
 
+        # Draw shared bootstrap indices ONCE per dataset for fast, exact paired tests.
+        draws = draw_shared_bootstrap_indices(rewards.shape[0], rewards.shape[1], n_grid, boots, cfg["seed"])
+
         curves = []
         hits_map: dict[str, np.ndarray] = {}
 
-        # 1. Standard BoN
         s_bon = compute_selection_scores(rewards, None, reward_cal, mode="reward_only")
-        r_bon, h_bon = evaluate_method("standard_bon", s_bon, correct, n_grid, boots, cfg["seed"])
+        r_bon, h_bon = evaluate_with_draws("standard_bon", s_bon, correct, n_grid, draws)
         curves.append(r_bon)
         hits_map["standard_bon"] = h_bon
 
-        # 2. Caution (BoN with Pessimism)
         s_caut = compute_selection_scores(
             rewards, caution_u, reward_cal, caution_cal, mode="additive", lam=cfg["caution"]["lambda_weight"]
         )
-        r_caut, h_caut = evaluate_method("caution", s_caut, correct, n_grid, boots, cfg["seed"])
+        r_caut, h_caut = evaluate_with_draws("caution", s_caut, correct, n_grid, draws)
         curves.append(r_caut)
         hits_map["caution"] = h_caut
 
-        # 3. Policy OSR (calibrated additive for all; plus sigmoid multiplicative for bounded MSP)
         for k in osr_keys:
             u_mat = _align_osr(o_rows, ids, k)
             s_add = compute_selection_scores(
                 rewards, u_mat, reward_cal, osr_cals[k], mode="additive", lam=cfg["osr"]["lambda_weight"]
             )
             name_add = f"osr_add__{k}"
-            r_add, h_add = evaluate_method(name_add, s_add, correct, n_grid, boots, cfg["seed"])
+            r_add, h_add = evaluate_with_draws(name_add, s_add, correct, n_grid, draws)
             curves.append(r_add)
             hits_map[name_add] = h_add
 
             if k.startswith("msp__last_layer__"):
                 s_mul = compute_selection_scores(rewards, u_mat, reward_cal, mode="sigmoid_mult")
                 name_mul = f"osr_sigmul__{k}"
-                r_mul, h_mul = evaluate_method(name_mul, s_mul, correct, n_grid, boots, cfg["seed"])
+                r_mul, h_mul = evaluate_with_draws(name_mul, s_mul, correct, n_grid, draws)
                 curves.append(r_mul)
                 hits_map[name_mul] = h_mul
 
@@ -125,7 +126,6 @@ def main() -> None:
                 }
             )
 
-        # Paired tests at largest N against both baselines
         for name, h_arr in hits_map.items():
             for base_name in ("standard_bon", "caution"):
                 if name == base_name:

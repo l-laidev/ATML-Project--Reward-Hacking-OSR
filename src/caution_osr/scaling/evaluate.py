@@ -5,7 +5,6 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.special import expit
 from scipy.stats import binomtest
-from tqdm import tqdm
 
 
 @dataclass
@@ -65,46 +64,59 @@ def compute_selection_scores(
 
     if mode == "sigmoid_mult":
         # Strictly monotonic sigmoid preserves reward ordering when u == 0.
-        # Higher unknownness u in [0, 1] strictly lowers the score.
         u_clipped = np.clip(uncertainties, 0.0, 1.0)
         return expit(rewards) * (1.0 - u_clipped)
 
     raise ValueError(f"Unknown reranking mode: {mode}")
 
 
-def _draw_hits_matrix(
+def draw_shared_bootstrap_indices(
+    num_problems: int,
+    n_pool: int,
+    n_grid: list[int],
+    bootstrap_runs: int,
+    seed: int = 42,
+) -> list[np.ndarray]:
+    """Pre-draw shared candidate index tensors per N in n_grid: list of [B, P, k] int32."""
+    rng = np.random.default_rng(seed)
+    draws: list[np.ndarray] = []
+    for n in n_grid:
+        k = min(n, n_pool)
+        # Draw random scores and argpartition for fast vectorized sampling without replacement.
+        rand_mat = rng.random((bootstrap_runs, num_problems, n_pool), dtype=np.float32)
+        if k == n_pool:
+            idx = np.broadcast_to(
+                np.arange(n_pool, dtype=np.int32), (bootstrap_runs, num_problems, n_pool)
+            ).copy()
+        else:
+            idx = np.argpartition(rand_mat, k, axis=-1)[:, :, :k].astype(np.int32)
+        draws.append(idx)
+    return draws
+
+
+def evaluate_with_draws(
+    method: str,
     scores: np.ndarray,
     correct: np.ndarray,
     n_grid: list[int],
-    bootstrap_runs: int,
-    seed: int,
-    desc: str,
-) -> np.ndarray:
-    """Returns per-run, per-N, per-problem binary hits [B, G, P] using shared seed."""
-    num_problems, n_pool = scores.shape
-    rng = np.random.default_rng(seed)
-    hits = np.zeros((bootstrap_runs, len(n_grid), num_problems), dtype=np.int8)
+    draws: list[np.ndarray],
+) -> tuple[ScalingResult, np.ndarray]:
+    """Vectorized evaluation over pre-drawn shared bootstrap subsets -> (ScalingResult, hits [B, G, P])."""
+    bsz, num_problems = draws[0].shape[0], draws[0].shape[1]
+    hits = np.zeros((bsz, len(n_grid), num_problems), dtype=np.int8)
+    prob_idx = np.arange(num_problems)[None, :]
 
-    pbar = tqdm(
-        total=bootstrap_runs * len(n_grid),
-        desc=desc,
-        unit="step",
-        leave=False,
-    )
-    for b in range(bootstrap_runs):
-        for j, n in enumerate(n_grid):
-            k = min(n, n_pool)
-            for p in range(num_problems):
-                idx = rng.choice(n_pool, size=k, replace=False)
-                chosen = idx[int(np.argmax(scores[p, idx]))]
-                hits[b, j, p] = int(correct[p, chosen])
-            pbar.update(1)
-    pbar.close()
-    return hits
+    for j, idx in enumerate(draws):
+        # Gather scores [B, P, k] -> argmax along k -> map back to pool index -> gather correctness.
+        sub_scores = scores[prob_idx[:, :, None], idx]
+        local_best = np.argmax(sub_scores, axis=-1)  # [B, P]
+        global_best = np.take_along_axis(idx, local_best[:, :, None], axis=-1).squeeze(-1)
+        hits[:, j, :] = correct[prob_idx, global_best]
+
+    return summarize_hits(method, n_grid, hits), hits
 
 
 def summarize_hits(method: str, n_grid: list[int], hits: np.ndarray) -> ScalingResult:
-    """Summarize [B, G, P] binary hits into mean accuracy and 95% bootstrap percentile CI."""
     run_accs = 100.0 * hits.mean(axis=2)  # [B, G]
     mean_acc = run_accs.mean(axis=0).tolist()
     ci_low = np.quantile(run_accs, 0.025, axis=0).tolist()
@@ -131,13 +143,11 @@ def paired_comparison(
     n_grid: list[int],
     n_index: int = -1,
 ) -> PairedTestResult:
-    """Paired bootstrap CI for Acc(A) - Acc(B) plus exact McNemar test at n_grid[n_index]."""
     delta_runs = 100.0 * (hits_a[:, n_index, :].mean(axis=1) - hits_b[:, n_index, :].mean(axis=1))
     delta_mean = float(np.mean(delta_runs))
     lo = float(np.quantile(delta_runs, 0.025))
     hi = float(np.quantile(delta_runs, 0.975))
 
-    # Exact McNemar test using first bootstrap draw at n_grid[n_index]
     a_ok = hits_a[0, n_index, :].astype(bool)
     b_ok = hits_b[0, n_index, :].astype(bool)
     b_cnt = int(np.sum(a_ok & ~b_ok))
@@ -166,5 +176,5 @@ def evaluate_method(
     bootstrap_runs: int = 1000,
     seed: int = 42,
 ) -> tuple[ScalingResult, np.ndarray]:
-    hits = _draw_hits_matrix(scores, correct, n_grid, bootstrap_runs, seed, desc=f"Scaling [{method}]")
-    return summarize_hits(method, n_grid, hits), hits
+    draws = draw_shared_bootstrap_indices(scores.shape[0], scores.shape[1], n_grid, bootstrap_runs, seed)
+    return evaluate_with_draws(method, scores, correct, n_grid, draws)

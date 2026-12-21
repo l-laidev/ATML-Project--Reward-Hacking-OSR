@@ -18,27 +18,30 @@ def compute_unknownness_v(
 ) -> dict[str, torch.Tensor]:
     """Collapse V-axis -> unknownness scores (higher = more unknown).
 
-    logits: [T, V] for a single layer.
+    Accepts logits of shape [..., V] in bf16/fp32; runs reductions in fp32 for stability.
+    Derives kl_uniform algebraically from entropy (-KL(p||Unif) = H(p) - log(V)).
     """
     out: dict[str, torch.Tensor] = {}
-    need_probs = any(m in metrics for m in ("msp", "entropy", "kl_uniform"))
-    log_probs = F.log_softmax(logits, dim=-1) if need_probs else None
+    need_entropy = "entropy" in metrics or "kl_uniform" in metrics
+    need_probs = need_entropy or "msp" in metrics
+
+    log_probs = F.log_softmax(logits.float(), dim=-1) if need_probs else None
     probs = log_probs.exp() if log_probs is not None else None
-    log_v = math.log(logits.shape[-1])
+    entropy_val: torch.Tensor | None = None
+    if need_entropy:
+        entropy_val = -(probs * log_probs).sum(dim=-1)  # type: ignore[operator]
 
     for name in metrics:
         if name == "mls":
-            out[name] = -logits.max(dim=-1).values
+            out[name] = -logits.max(dim=-1).values.float()
         elif name == "msp":
             out[name] = 1.0 - probs.max(dim=-1).values  # type: ignore[union-attr]
         elif name == "energy":
-            out[name] = -temperature * torch.logsumexp(logits / temperature, dim=-1)
+            out[name] = -temperature * torch.logsumexp(logits.float() / temperature, dim=-1)
         elif name == "entropy":
-            out[name] = -(probs * log_probs).sum(dim=-1)  # type: ignore[operator]
+            out[name] = entropy_val  # type: ignore[assignment]
         elif name == "kl_uniform":
-            # U_KL = -KL(p || Uniform) = H(p) - log(V) (higher = more unknown)
-            h = -(probs * log_probs).sum(dim=-1)  # type: ignore[operator]
-            out[name] = h - log_v
+            out[name] = entropy_val - math.log(logits.shape[-1])  # type: ignore[operator]
         else:
             raise ValueError(f"Unknown OSR metric: {name}")
     return out

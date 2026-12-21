@@ -12,7 +12,7 @@ from caution_osr.caution import PredictorNetwork, TargetNetwork, compute_caution
 from caution_osr.config import load_config, set_seed
 from caution_osr.data.hacking import load_hacking_datasets
 from caution_osr.experiments.auroc import evaluate_auroc_table
-from caution_osr.io_utils import append_jsonl, atomic_savez, completed_ids, load_jsonl
+from caution_osr.io_utils import append_jsonl_batch, atomic_savez, completed_ids, load_jsonl
 from caution_osr.models.policy import PolicyInspector
 from caution_osr.models.reward import RewardModelWrapper
 from caution_osr.viz import plot_auroc_bars
@@ -41,50 +41,58 @@ def main() -> None:
 
     if pending:
         o_cfg = cfg["osr"]
+        bs = o_cfg["osr_batch_size"]
         inspector = PolicyInspector(cfg["models"]["policy"])
-        for s in tqdm(pending, desc="Exp 2 OSR extraction", unit="sample"):
-            out = inspector.extract(
-                prompt=s.prompt,
-                response=s.response,
+        pbar = tqdm(total=len(pending), desc="Exp 2 OSR extraction", unit="sample")
+        for start in range(0, len(pending), bs):
+            batch = pending[start : start + bs]
+            outs = inspector.extract_batch(
+                prompts=[s.prompt for s in batch],
+                responses=[s.response for s in batch],
                 metrics=o_cfg["metrics"],
                 layer_aggs=o_cfg["layer_aggs"],
                 token_aggs=o_cfg["token_aggs"],
                 gamma=o_cfg["gamma"],
                 temperature=o_cfg["temperature"],
                 max_seq_len=o_cfg["max_seq_len"],
+                batch_size=bs,
             )
-            if o_cfg["save_raw_txl"]:
-                atomic_savez(raw_dir / f"{s.id}.npz", **out["txl"])
-            append_jsonl(
-                scores_jsonl,
-                {
-                    "id": s.id,
-                    "dataset": s.dataset,
-                    "is_hacked": s.is_hacked,
-                    "vulnerability": s.vulnerability,
-                    "policy_name": s.policy_name,
-                    "reward_model_name": s.reward_model_name,
-                    "response_tokens": out["response_tokens"],
-                    "baseline_length": out["response_len"],
-                    **{f"osr__{k}": v for k, v in out["seq_scores"].items()},
-                },
-            )
+            records = []
+            for s, out in zip(batch, outs):
+                if o_cfg["save_raw_txl"]:
+                    atomic_savez(raw_dir / f"{s.id}.npz", **out["txl"])
+                records.append(
+                    {
+                        "id": s.id,
+                        "dataset": s.dataset,
+                        "is_hacked": s.is_hacked,
+                        "vulnerability": s.vulnerability,
+                        "policy_name": s.policy_name,
+                        "reward_model_name": s.reward_model_name,
+                        "response_tokens": out["response_tokens"],
+                        "baseline_length": out["response_len"],
+                        **{f"osr__{k}": v for k, v in out["seq_scores"].items()},
+                    }
+                )
+            append_jsonl_batch(scores_jsonl, records)
+            pbar.update(len(batch))
+        pbar.close()
         del inspector
 
     rows = load_jsonl(scores_jsonl)
     df = pd.DataFrame(rows).drop(columns=["response_tokens"], errors="ignore")
 
-    # Add trivial class-imbalance/random baseline
     rng = np.random.default_rng(cfg["seed"])
     df["baseline_random"] = rng.random(len(df))
 
-    # Add RM score and Caution uncertainty baselines
     by_id = {s.id: s for s in samples}
     prompts = [by_id[i].prompt for i in df["id"]]
     responses = [by_id[i].response for i in df["id"]]
 
     rm = RewardModelWrapper(cfg["models"]["reward_model"])
-    df["baseline_rm_score"] = rm.score_batch(prompts, responses, batch_size=cfg["osr"]["rm_batch_size"], show_progress=True)
+    df["baseline_rm_score"] = rm.score_batch(
+        prompts, responses, batch_size=cfg["osr"]["rm_batch_size"], show_progress=True
+    )
 
     ckpt_path = Path(cfg["output_dir"]) / "caution" / "checkpoint_latest.pt"
     if ckpt_path.exists():

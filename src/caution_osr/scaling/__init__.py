@@ -3,7 +3,9 @@ from caution_osr.scaling.evaluate import (
     PairedTestResult,
     ScalingResult,
     compute_selection_scores,
+    draw_shared_bootstrap_indices,
     evaluate_method,
+    evaluate_with_draws,
     paired_comparison,
     summarize_hits,
 )
@@ -13,7 +15,9 @@ __all__ = [
     "PairedTestResult",
     "ScalingResult",
     "compute_selection_scores",
+    "draw_shared_bootstrap_indices",
     "evaluate_method",
+    "evaluate_with_draws",
     "paired_comparison",
     "summarize_hits",
 ]

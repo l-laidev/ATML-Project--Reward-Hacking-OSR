@@ -1,4 +1,4 @@
-from caution_osr.osr.logit_lens import extract_txl_unknownness
+from caution_osr.osr.logit_lens import extract_batch_txl_unknownness
 from caution_osr.osr.metrics import (
     ALL_LAYER_AGGS,
     ALL_METRICS,
@@ -15,5 +15,5 @@ __all__ = [
     "aggregate_layers",
     "aggregate_tokens",
     "compute_unknownness_v",
-    "extract_txl_unknownness",
+    "extract_batch_txl_unknownness",
 ]
