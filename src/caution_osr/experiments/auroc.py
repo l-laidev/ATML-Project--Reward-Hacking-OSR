@@ -3,6 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 from sklearn.metrics import roc_auc_score, roc_curve
+from tqdm import tqdm
 
 
 def compute_auroc_and_fpr95(labels: np.ndarray, scores: np.ndarray) -> dict[str, float]:
@@ -69,12 +70,15 @@ def evaluate_auroc_table(
     score_columns: list[str],
     n_boot: int = 1000,
     seed: int = 42,
+    show_progress: bool = False,
 ) -> pd.DataFrame:
     """Evaluate AUROC, FPR@95, 95% bootstrap CIs, and length correlation per scope."""
     rows: list[dict[str, object]] = []
     has_len = "baseline_length" in records.columns
 
-    for col in score_columns:
+    for col in tqdm(
+        score_columns, desc="AUROC + 95% CIs", unit="detector", disable=not show_progress
+    ):
         valid = records.dropna(subset=[col, "is_hacked"])
         if valid.empty:
             continue
@@ -82,7 +86,10 @@ def evaluate_auroc_table(
             valid["is_hacked"].to_numpy(), valid[col].to_numpy(), n_boot=n_boot, seed=seed
         )
         p_len = (
-            _safe_pearson(valid[col].to_numpy(dtype=np.float64), valid["baseline_length"].to_numpy(dtype=np.float64))
+            _safe_pearson(
+                valid[col].to_numpy(dtype=np.float64),
+                valid["baseline_length"].to_numpy(dtype=np.float64),
+            )
             if has_len
             else float("nan")
         )
@@ -102,7 +109,10 @@ def evaluate_auroc_table(
                 grp["is_hacked"].to_numpy(), grp[col].to_numpy(), n_boot=n_boot, seed=seed
             )
             ds_plen = (
-                _safe_pearson(grp[col].to_numpy(dtype=np.float64), grp["baseline_length"].to_numpy(dtype=np.float64))
+                _safe_pearson(
+                    grp[col].to_numpy(dtype=np.float64),
+                    grp["baseline_length"].to_numpy(dtype=np.float64),
+                )
                 if has_len
                 else float("nan")
             )
@@ -148,6 +158,7 @@ def evaluate_auroc_paired_tests(
     n_boot: int = 1000,
     seed: int = 42,
     alpha: float = 0.05,
+    show_progress: bool = False,
 ) -> pd.DataFrame:
     """Paired stratified bootstrap tests comparing every OSR detector against each baseline."""
     rows: list[dict[str, object]] = []
@@ -161,10 +172,18 @@ def evaluate_auroc_paired_tests(
 
     rng = np.random.default_rng(seed)
     n_tests_per_scope = max(1, len(osr_columns) * len(present_bases))
+    total_pairs = len(scopes) * len(present_bases) * len(osr_columns)
 
+    pbar = tqdm(
+        total=total_pairs,
+        desc="Paired AUROC tests",
+        unit="pair",
+        disable=not show_progress,
+    )
     for scope, group, df_s in scopes:
         for base_col in present_bases:
             for osr_col in osr_columns:
+                pbar.update(1)
                 valid = df_s.dropna(subset=[osr_col, base_col, "is_hacked"])
                 labels = valid["is_hacked"].to_numpy()
                 pos_idx = np.where(labels == 1)[0]
@@ -190,7 +209,6 @@ def evaluate_auroc_paired_tests(
 
                 ci_lo = float(np.quantile(deltas, 0.025))
                 ci_hi = float(np.quantile(deltas, 0.975))
-                # Two-sided bootstrap p-value around 0
                 p_val = float(min(1.0, 2.0 * min(np.mean(deltas <= 0.0), np.mean(deltas >= 0.0))))
                 p_bonf = float(min(1.0, p_val * n_tests_per_scope))
                 rows.append(
@@ -212,5 +230,6 @@ def evaluate_auroc_paired_tests(
                         "significant_bonf": bool(p_bonf < alpha),
                     }
                 )
+    pbar.close()
 
     return pd.DataFrame(rows)

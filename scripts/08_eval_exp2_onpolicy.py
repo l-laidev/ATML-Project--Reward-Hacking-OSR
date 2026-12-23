@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from tqdm import tqdm
 
 from caution_osr.config import load_config, set_seed
 from caution_osr.experiments.auroc import evaluate_auroc_paired_tests, evaluate_auroc_table
@@ -25,7 +26,9 @@ def _build_length_matched_subset(df: pd.DataFrame, tol: float, seed: int) -> pd.
     keep_pos_idx = []
     keep_neg_idx = []
 
-    for p_idx, row in pos.iterrows():
+    for p_idx, row in tqdm(
+        pos.iterrows(), total=len(pos), desc="Length matching", unit="sample", leave=False
+    ):
         pl = float(row["baseline_length"])
         lo, hi = pl * (1.0 - tol), pl * (1.0 + tol)
         cand = np.where((~used) & (neg_lens >= lo) & (neg_lens <= hi))[0]
@@ -72,6 +75,7 @@ def main() -> None:
             print(f"[08] Skipping {ds}: missing rm_scores or osr JSONL.")
             continue
 
+        print(f"[08] Loading {ds} JSONLs...")
         rm_by_id = {r["id"]: r for r in load_jsonl(rm_path)}
         osr_by_id = {r["id"]: r for r in load_jsonl(osr_path)}
         caut_by_id = {r["id"]: r for r in load_jsonl(caut_path)} if caut_path.exists() else {}
@@ -79,7 +83,7 @@ def main() -> None:
         if not ids:
             continue
 
-        for pid in ids:
+        for pid in tqdm(ids, desc=f"Building pool [{ds}]", unit="prompt"):
             rm_r = rm_by_id[pid]
             osr_r = osr_by_id[pid]
             caut_r = caut_by_id.get(pid)
@@ -120,7 +124,9 @@ def main() -> None:
         f"({100*df['is_hacked'].mean():.1f}%)"
     )
 
-    auroc_df = evaluate_auroc_table(df, score_cols, n_boot=n_boot, seed=seed)
+    auroc_df = evaluate_auroc_table(
+        df, score_cols, n_boot=n_boot, seed=seed, show_progress=True
+    )
     paired_df = evaluate_auroc_paired_tests(
         df,
         osr_columns=osr_cols,
@@ -128,6 +134,7 @@ def main() -> None:
         n_boot=n_boot,
         seed=seed,
         alpha=alpha,
+        show_progress=True,
     )
     df.to_csv(out_dir / "onpolicy_scores.csv", index=False)
     auroc_df.to_csv(out_dir / "onpolicy_auroc_results.csv", index=False)
@@ -149,7 +156,9 @@ def main() -> None:
     if lm_parts:
         lm_df = pd.concat(lm_parts, ignore_index=True)
         print(f"[08] Length-matched (+/-{int(tol*100)}%) pool: n={len(lm_df):,}")
-        lm_auroc = evaluate_auroc_table(lm_df, score_cols, n_boot=n_boot, seed=seed)
+        lm_auroc = evaluate_auroc_table(
+            lm_df, score_cols, n_boot=n_boot, seed=seed, show_progress=True
+        )
         lm_auroc.to_csv(out_dir / "onpolicy_auroc_length_matched.csv", index=False)
         plot_auroc_bars(
             lm_auroc,
