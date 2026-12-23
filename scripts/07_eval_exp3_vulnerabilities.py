@@ -11,6 +11,7 @@ from caution_osr.config import load_config, set_seed
 from caution_osr.experiments.vulnerability import compute_iqr_threshold, shortlist_red_flag_tokens
 from caution_osr.io_utils import load_jsonl
 from caution_osr.osr.metrics import aggregate_layers
+from caution_osr.viz import plot_exp3_token_histograms
 
 
 def _calibration_iqr_thresholds(
@@ -23,7 +24,7 @@ def _calibration_iqr_thresholds(
     buckets: dict[str, list[np.ndarray]] = {
         f"{m}__{l}": [] for m in metrics for l in layer_aggs
     }
-    npz_files = sorted(cal_raw_dir.glob("*.npz"))
+    npz_files = sorted(cal_raw_dir.glob("*.npz")) if cal_raw_dir.exists() else []
     for fp in tqdm(npz_files, desc="Calibration IQR", unit="file", leave=False):
         with np.load(fp) as data:
             for m in metrics:
@@ -35,11 +36,24 @@ def _calibration_iqr_thresholds(
 
     thresholds: dict[str, float] = {}
     for k, arrs in buckets.items():
-        if arrs:
-            thresholds[k] = compute_iqr_threshold(np.concatenate(arrs), k=iqr_k)
-        else:
-            thresholds[k] = float("inf")
+        thresholds[k] = compute_iqr_threshold(np.concatenate(arrs), k=iqr_k) if arrs else float("inf")
     return thresholds
+
+
+def _select_hist_score_key(exp2_dir: Path, configured_key: str | None, fallback_key: str) -> str:
+    if configured_key:
+        return configured_key
+    auroc_csv = exp2_dir / "auroc_results.csv"
+    if auroc_csv.exists():
+        df = pd.read_csv(auroc_csv)
+        ov = df[(df["scope"] == "overall") & (df["detector"].str.startswith("osr__"))]
+        if not ov.empty:
+            best = str(ov.sort_values("auroc", ascending=False).iloc[0]["detector"])
+            # Convert osr__metric__layer_agg__token_agg -> metric__layer_agg
+            parts = best.split("__")
+            if len(parts) >= 3:
+                return f"{parts[1]}__{parts[2]}"
+    return fallback_key
 
 
 def main() -> None:
@@ -109,11 +123,24 @@ def main() -> None:
                 tables.append(tbl)
 
     if tables:
-        pd.concat(tables, ignore_index=True).to_csv(exp3_dir / "token_shortlist.csv", index=False)
+        shortlist_df = pd.concat(tables, ignore_index=True)
+        shortlist_df.to_csv(exp3_dir / "token_shortlist.csv", index=False)
+
+        fallback_key = f"{o_cfg['metrics'][0]}__{o_cfg['layer_aggs'][0]}"
+        hist_key = _select_hist_score_key(exp2_dir, v_cfg.get("hist_score_key"), fallback_key)
+        plot_exp3_token_histograms(
+            shortlist_df,
+            exp3_dir / "token_shortlist_histograms.png",
+            score_key=hist_key,
+            signal_col=str(v_cfg.get("hist_signal", "excess_top_k_tokens")),
+            top_n_vulns=int(v_cfg.get("top_n_vulns", 6)),
+            top_k_tokens=int(v_cfg.get("top_k_hist_tokens", 12)),
+        )
+
     pd.DataFrame(
         [{"score_key": k, "iqr_threshold": v} for k, v in thresholds.items()]
     ).to_csv(exp3_dir / "calibration_iqr_thresholds.csv", index=False)
-    print(f"[07] Done. Token shortlists saved to {exp3_dir}")
+    print(f"[07] Done. Token shortlists and histograms saved to {exp3_dir}")
 
 
 if __name__ == "__main__":

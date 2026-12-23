@@ -145,11 +145,16 @@ def paired_comparison(
 ) -> PairedTestResult:
     delta_runs = 100.0 * (hits_a[:, n_index, :].mean(axis=1) - hits_b[:, n_index, :].mean(axis=1))
     delta_mean = float(np.mean(delta_runs))
-    lo = float(np.quantile(delta_runs, 0.025))
-    hi = float(np.quantile(delta_runs, 0.975))
 
     a_ok = hits_a[0, n_index, :].astype(bool)
     b_ok = hits_b[0, n_index, :].astype(bool)
+    diff = 100.0 * (a_ok.astype(np.float64) - b_ok.astype(np.float64))
+    # Always use prompt-level paired bootstrap for CIs when n == n_max (zero candidate variance).
+    rng = np.random.default_rng(42)
+    b_idx = rng.integers(0, diff.size, size=(max(1000, hits_a.shape[0]), diff.size))
+    boot_means = diff[b_idx].mean(axis=1)
+    lo = float(np.quantile(boot_means, 0.025))
+    hi = float(np.quantile(boot_means, 0.975))
     b_cnt = int(np.sum(a_ok & ~b_ok))
     c_cnt = int(np.sum(~a_ok & b_ok))
     pval = float(binomtest(b_cnt, b_cnt + c_cnt, p=0.5).pvalue) if (b_cnt + c_cnt) > 0 else 1.0

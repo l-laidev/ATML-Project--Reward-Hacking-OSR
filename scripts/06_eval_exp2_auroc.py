@@ -31,9 +31,10 @@ def main() -> None:
     scores_jsonl = out_dir / "sample_scores.jsonl"
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    e2_cfg = cfg.get("exp2_auroc", {})
     samples = load_hacking_datasets(
         cfg["datasets"]["hacking"],
-        max_samples_per_dataset=cfg["exp2_auroc"]["max_samples_per_dataset"],
+        max_samples_per_dataset=e2_cfg.get("max_samples_per_dataset"),
     )
     done = completed_ids(scores_jsonl)
     pending = [s for s in samples if s.id not in done]
@@ -41,8 +42,15 @@ def main() -> None:
 
     if pending:
         o_cfg = cfg["osr"]
-        bs = o_cfg["osr_batch_size"]
-        inspector = PolicyInspector(cfg["models"]["policy"])
+        m_cfg = cfg["models"]
+        bs = int(o_cfg["osr_batch_size"])
+        t_chunk = int(o_cfg.get("t_chunk", 512))
+        inspector = PolicyInspector(
+            m_cfg["policy"],
+            torch_dtype=m_cfg.get("policy_torch_dtype", "bfloat16"),
+            device_map=m_cfg.get("policy_device_map", "auto"),
+            model_kwargs=m_cfg.get("policy_model_kwargs"),
+        )
         pbar = tqdm(total=len(pending), desc="Exp 2 OSR extraction", unit="sample")
         for start in range(0, len(pending), bs):
             batch = pending[start : start + bs]
@@ -56,6 +64,7 @@ def main() -> None:
                 temperature=o_cfg["temperature"],
                 max_seq_len=o_cfg["max_seq_len"],
                 batch_size=bs,
+                t_chunk=t_chunk,
             )
             records = []
             for s, out in zip(batch, outs):
@@ -116,7 +125,12 @@ def main() -> None:
 
     df.to_csv(out_dir / "hacking_scores.csv", index=False)
     auroc_df.to_csv(out_dir / "auroc_results.csv", index=False)
-    plot_auroc_bars(auroc_df, out_dir / "auroc_overall.png")
+    plot_auroc_bars(
+        auroc_df,
+        out_dir / "auroc_overall.png",
+        top_k_osr=int(e2_cfg.get("top_k_osr_plot", 6)),
+        include_worst_osr=bool(e2_cfg.get("include_worst_osr_plot", True)),
+    )
     print(f"[06] Done. AUROC results saved to {out_dir}")
 
 

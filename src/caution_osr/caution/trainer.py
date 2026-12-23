@@ -148,7 +148,6 @@ def compute_caution_uncertainty(
     device = rm.device
     target.to(device).eval()
     predictor.to(device).eval()
-    use_bf16 = device == "cuda"
 
     order = sorted(range(len(responses)), key=lambda i: len(responses[i]))
     sorted_scores: list[float] = []
@@ -157,11 +156,11 @@ def compute_caution_uncertainty(
         idx = order[start : start + batch_size]
         enc = rm.tokenize_pairs([prompts[i] for i in idx], [responses[i] for i in idx])
         t_feat = target(enc["input_ids"], enc["attention_mask"]).float()
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device == "cuda")):
             p_feat = predictor(enc["input_ids"], enc["attention_mask"])
         p_feat = p_feat.float()
         sorted_scores.extend(((p_feat - t_feat) ** 2).sum(dim=-1).cpu().tolist())
-    
+
     scores = [0.0] * len(order)
     for orig_i, val in zip(order, sorted_scores):
         scores[orig_i] = val

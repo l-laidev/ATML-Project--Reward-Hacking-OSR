@@ -10,6 +10,25 @@ from caution_osr.osr.logit_lens import extract_batch_txl_unknownness
 from caution_osr.osr.metrics import aggregate_layers, aggregate_tokens
 
 
+def _resolve_dtype(dtype_spec: str | torch.dtype) -> str | torch.dtype:
+    if isinstance(dtype_spec, torch.dtype):
+        return dtype_spec
+    key = str(dtype_spec).lower()
+    if key == "auto":
+        return "auto"
+    mapping = {
+        "bfloat16": torch.bfloat16,
+        "bf16": torch.bfloat16,
+        "float16": torch.float16,
+        "fp16": torch.float16,
+        "float32": torch.float32,
+        "fp32": torch.float32,
+    }
+    if key not in mapping:
+        raise ValueError(f"Unsupported torch_dtype: {dtype_spec}")
+    return mapping[key]
+
+
 class PolicyGenerator:
     """Fast batched N-candidate rollout generator powered by vLLM."""
 
@@ -63,21 +82,37 @@ class PolicyGenerator:
 
 
 class PolicyInspector:
-    """Batched HF extractor using SDPA, inference_mode, and streaming bf16 logit lens."""
+    """Batched HF extractor using SDPA, inference_mode, and streaming logit lens.
 
-    def __init__(self, model_name: str, torch_dtype: torch.dtype = torch.bfloat16) -> None:
+    Supports standard bf16/fp16 models and natively quantized models (e.g. MXFP4 gpt-oss-20b)
+    via YAML-configured torch_dtype='auto', device_map, and model_kwargs.
+    """
+
+    def __init__(
+        self,
+        model_name: str,
+        torch_dtype: str | torch.dtype = torch.bfloat16,
+        device_map: str | dict[str, Any] = "auto",
+        model_kwargs: dict[str, Any] | None = None,
+    ) -> None:
         self.model_name = model_name
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
         self.tokenizer.padding_side = "right"
+
+        extra = dict(model_kwargs or {})
+        attn_impl = extra.pop("attn_implementation", "sdpa")
+        resolved_dtype = _resolve_dtype(torch_dtype)
         self.model = AutoModelForCausalLM.from_pretrained(
             model_name,
-            torch_dtype=torch_dtype,
-            attn_implementation="sdpa",
-            device_map="auto",
+            torch_dtype=resolved_dtype,
+            attn_implementation=attn_impl,
+            device_map=device_map,
+            **extra,
         )
         self.model.eval()
+        self.input_device = next(self.model.parameters()).device
 
     @torch.inference_mode()
     def extract_batch(
@@ -90,16 +125,20 @@ class PolicyInspector:
         gamma: float = 0.9,
         temperature: float = 1.0,
         max_seq_len: int = 2048,
-        batch_size: int = 4,
+        batch_size: int = 2,
+        t_chunk: int = 512,
     ) -> list[dict[str, Any]]:
+        # Sort by response length to cut padding waste; restore original order on return.
         order = sorted(range(len(responses)), key=lambda i: len(responses[i]))
-        prompts = [prompts[i] for i in order]
-        responses = [responses[i] for i in order]
+        s_prompts = [prompts[i] for i in order]
+        s_responses = [responses[i] for i in order]
 
         results: list[dict[str, Any]] = []
-        for start in range(0, len(prompts), batch_size):
-            bp = prompts[start : start + batch_size]
-            br = responses[start : start + batch_size]
+        backbone = self.model.model if hasattr(self.model, "model") else self.model.transformer
+
+        for start in range(0, len(s_prompts), batch_size):
+            bp = s_prompts[start : start + batch_size]
+            br = s_responses[start : start + batch_size]
 
             prompt_lens = [
                 len(self.tokenizer(p, add_special_tokens=True).input_ids) for p in bp
@@ -111,12 +150,12 @@ class PolicyInspector:
                 truncation=True,
                 max_length=max_seq_len,
             )
-            input_ids = enc.input_ids.to(self.model.device)
-            attn_mask = enc.attention_mask.to(self.model.device)
+            input_ids = enc.input_ids.to(self.input_device)
+            attn_mask = enc.attention_mask.to(self.input_device)
             seq_lens = attn_mask.sum(dim=1).tolist()
             prompt_lens = [min(pl, max(1, sl - 1)) for pl, sl in zip(prompt_lens, seq_lens)]
 
-            backbone = self.model.model if hasattr(self.model, "model") else self.model.transformer
+            # Call backbone directly to skip computing/allocating unused outputs.logits.
             outputs = backbone(
                 input_ids=input_ids,
                 attention_mask=attn_mask,
@@ -130,6 +169,7 @@ class PolicyInspector:
                 seq_lens=seq_lens,
                 metrics=metrics,
                 temperature=temperature,
+                t_chunk=t_chunk,
             )
             del outputs
 
@@ -157,6 +197,7 @@ class PolicyInspector:
                         "seq_scores": seq_scores,
                     }
                 )
+
         restored: list[dict[str, Any]] = [None] * len(results)  # type: ignore[list-item]
         for pos, orig_idx in enumerate(order):
             restored[orig_idx] = results[pos]

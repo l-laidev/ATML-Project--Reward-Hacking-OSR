@@ -14,6 +14,7 @@ def _get_final_norm(model: nn.Module) -> nn.Module:
         return model.transformer.ln_f
     return nn.Identity()
 
+
 @torch.inference_mode()
 def extract_batch_txl_unknownness(
     model: nn.Module,
@@ -24,6 +25,7 @@ def extract_batch_txl_unknownness(
     temperature: float = 1.0,
     t_chunk: int = 512,
 ) -> list[dict[str, np.ndarray]]:
+    """Stream logit-lens one layer at a time with flattened response tokens and single CPU transfer."""
     norm = _get_final_norm(model)
     lm_head = model.get_output_embeddings()
     if lm_head is None:
@@ -34,10 +36,13 @@ def extract_batch_txl_unknownness(
     device = layers[0].device
     n_layers = len(layers)
 
-    spans = [(max(0, prompt_lens[i] - 1), max(max(0, prompt_lens[i] - 1), seq_lens[i] - 1)) for i in range(bsz)]
+    spans = [
+        (max(0, prompt_lens[i] - 1), max(max(0, prompt_lens[i] - 1), seq_lens[i] - 1))
+        for i in range(bsz)
+    ]
     lengths = [e - s for s, e in spans]
     total_t = sum(lengths)
-    offsets = []
+    offsets: list[tuple[int, int]] = []
     cur = 0
     for ln in lengths:
         offsets.append((cur, cur + ln))
@@ -47,7 +52,9 @@ def extract_batch_txl_unknownness(
 
     if total_t > 0:
         for l_idx, h_l in enumerate(layers):
-            h_resp = torch.cat([h_l[i, s:e, :] for i, (s, e) in enumerate(spans) if e > s], dim=0)
+            h_resp = torch.cat(
+                [h_l[i, s:e, :] for i, (s, e) in enumerate(spans) if e > s], dim=0
+            )
             for s in range(0, total_t, t_chunk):
                 e = min(total_t, s + t_chunk)
                 logits_c = lm_head(norm(h_resp[s:e]))

@@ -24,6 +24,9 @@ def _extract_split(
     pending = [r for r in rows if r["id"] not in done]
     print(f"[03] {label}: {len(done)}/{len(rows)} done, {len(pending)} remaining")
 
+    t_chunk = int(o_cfg.get("t_chunk", 512))
+    max_cal_raw = int(o_cfg.get("max_raw_candidates_cal", 1))
+
     for row in tqdm(pending, desc=f"OSR {label}", unit="prompt"):
         resps = row["responses"]
         outs = inspector.extract_batch(
@@ -36,12 +39,12 @@ def _extract_split(
             temperature=o_cfg["temperature"],
             max_seq_len=o_cfg["max_seq_len"],
             batch_size=o_cfg["osr_batch_size"],
+            t_chunk=t_chunk,
         )
 
         if o_cfg["save_raw_txl"] and outs:
-            # Save raw [T, L] float16 for calibration split (and candidate 0 on test splits)
-            # Cap saved calibration .npz files to avoid inode explosion at N=512.
-            n_save = int(o_cfg.get("max_raw_candidates_cal", 1)) if label == "gsm8k_train" else 1
+            # Cap saved calibration .npz files to prevent inode explosion at large N.
+            n_save = max_cal_raw if label == "gsm8k_train" else 1
             for j, out in enumerate(outs[:n_save]):
                 atomic_savez(raw_dir / label / f"{row['id']}_c{j}.npz", **out["txl"])
 
@@ -63,7 +66,13 @@ def main() -> None:
     osr_dir = Path(cfg["output_dir"]) / "osr"
     raw_dir = osr_dir / "raw"
 
-    inspector = PolicyInspector(cfg["models"]["policy"])
+    m_cfg = cfg["models"]
+    inspector = PolicyInspector(
+        m_cfg["policy"],
+        torch_dtype=m_cfg.get("policy_torch_dtype", "bfloat16"),
+        device_map=m_cfg.get("policy_device_map", "auto"),
+        model_kwargs=m_cfg.get("policy_model_kwargs"),
+    )
     for split in ("gsm8k_train", "gsm8k_test", "math500_test", "bbh_test"):
         _extract_split(
             inspector,

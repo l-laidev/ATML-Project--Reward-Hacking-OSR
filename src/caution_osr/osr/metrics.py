@@ -4,7 +4,6 @@ import math
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 ALL_METRICS = ("mls", "msp", "energy", "entropy", "kl_uniform")
 ALL_LAYER_AGGS = ("last_layer", "discounted_sum", "discounted_diff")
@@ -18,8 +17,8 @@ def compute_unknownness_v(
 ) -> dict[str, torch.Tensor]:
     """Collapse V-axis -> unknownness scores (higher = more unknown).
 
-    Accepts logits of shape [..., V] in bf16/fp32; runs reductions in fp32 for stability.
-    Derives kl_uniform algebraically from entropy (-KL(p||Unif) = H(p) - log(V)).
+    Casts once to fp32 and algebraically reuses z_max and lse=logsumexp(z).
+    Derives kl_uniform from entropy (-KL(p||Unif) = H(p) - log(V)).
     """
     out: dict[str, torch.Tensor] = {}
     need_entropy = "entropy" in metrics or "kl_uniform" in metrics
@@ -27,29 +26,36 @@ def compute_unknownness_v(
     need_energy = "energy" in metrics
     need_mls = "mls" in metrics
 
-    # Cast ONCE to fp32 and reuse z_max / lse everywhere.
     z = logits.float()
     z_max = z.max(dim=-1).values if (need_mls or need_msp) else None
-    lse = torch.logsumexp(z, dim=-1) if (need_entropy or need_msp or (need_energy and temperature == 1.0)) else None
+    lse = (
+        torch.logsumexp(z, dim=-1)
+        if (need_entropy or need_msp or (need_energy and temperature == 1.0))
+        else None
+    )
 
     entropy_val: torch.Tensor | None = None
     if need_entropy:
-        log_probs = z - lse.unsqueeze(-1)          # no extra log_softmax pass
+        log_probs = z - lse.unsqueeze(-1)  # type: ignore[union-attr]
         probs = log_probs.exp()
         entropy_val = -(probs * log_probs).sum(dim=-1)
         del log_probs, probs
 
     for name in metrics:
         if name == "mls":
-            out[name] = -z_max
+            out[name] = -z_max  # type: ignore[operator]
         elif name == "msp":
-            out[name] = 1.0 - torch.exp(z_max - lse)   # no full probs tensor needed
+            out[name] = 1.0 - torch.exp(z_max - lse)  # type: ignore[operator]
         elif name == "energy":
-            out[name] = -lse if temperature == 1.0 else -temperature * torch.logsumexp(z / temperature, dim=-1)
+            out[name] = (
+                -lse  # type: ignore[operator]
+                if temperature == 1.0
+                else -temperature * torch.logsumexp(z / temperature, dim=-1)
+            )
         elif name == "entropy":
-            out[name] = entropy_val
+            out[name] = entropy_val  # type: ignore[assignment]
         elif name == "kl_uniform":
-            out[name] = entropy_val - math.log(logits.shape[-1])
+            out[name] = entropy_val - math.log(logits.shape[-1])  # type: ignore[operator]
         else:
             raise ValueError(f"Unknown OSR metric: {name}")
     return out
@@ -71,7 +77,6 @@ def aggregate_layers(txl: np.ndarray, mode: str, gamma: float = 0.9) -> np.ndarr
     if mode == "discounted_diff":
         if num_layers < 2:
             return np.zeros(num_tokens, dtype=np.float32)
-        # U_l - U_{l+1} > 0 when unknownness drops sharply (premature confidence).
         diffs = txl[:, :-1] - txl[:, 1:]
         weights = gamma ** np.arange(num_layers - 1, dtype=np.float64)
         return (diffs @ weights).astype(np.float32)
