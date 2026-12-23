@@ -55,7 +55,10 @@ def main() -> None:
     train_prompts = [r["prompt"] for r in train_rows]
     train_responses = [r["responses"][0] for r in train_rows]
 
-    rm = RewardModelWrapper(cfg["models"]["reward_model"])
+    rm = RewardModelWrapper(
+        cfg["models"]["reward_model"],
+        max_length=int(cfg["models"].get("rm_max_length", 2048)),
+    )
     target = TargetNetwork(rm.model, num_layers=c_cfg["target_layers"])
     predictor = PredictorNetwork(
         rm.model,

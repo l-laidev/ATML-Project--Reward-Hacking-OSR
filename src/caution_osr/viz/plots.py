@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import logging
 from collections import Counter
 from pathlib import Path
 
@@ -9,8 +10,17 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 
+import string
+
+_PUNCT_CHARS = set(string.punctuation)
+
+
+def is_content_token(tok: str) -> bool:
+    cleaned = tok.replace("Ġ", "").replace("▁", "").replace("Ċ", "").replace("ĉ", "").strip()
+    return bool(cleaned) and any(ch.isalnum() for ch in cleaned) and not all(ch in _PUNCT_CHARS for ch in cleaned)
 from caution_osr.scaling.evaluate import ScalingResult
 
+logger = logging.getLogger(__name__)
 sns.set_theme(style="whitegrid", context="paper", font_scale=1.1)
 
 
@@ -28,7 +38,8 @@ def _parse_token_list(val: object) -> list[str]:
             parsed = ast.literal_eval(val)
             if isinstance(parsed, list):
                 return [str(t) for t in parsed]
-        except Exception:
+        except (ValueError, SyntaxError) as exc:
+            logger.warning("Failed to parse token list cell %r: %s", val[:60], exc)
             return []
     return []
 
@@ -95,18 +106,24 @@ def plot_lambda_sweep(
     sweep_df: pd.DataFrame,
     title: str,
     out_path: Path,
+    default_lam_osr: float = 0.5,
     top_k_osr: int = 4,
+    methods: list[str] | None = None,
 ) -> None:
-    """Plot final-N accuracy across lambda values for Caution and dynamically selected top-K OSR."""
+    """Plot post-hoc lambda sensitivity (selecting methods by default lambda, NOT test-set max)."""
     if sweep_df.empty:
         return
-    osr_only = sweep_df[sweep_df["method"] != "caution"]
-    best_by_method = (
-        osr_only.groupby("method")["final_acc"].max().sort_values(ascending=False)
-    )
-    chosen = list(best_by_method.head(top_k_osr).index)
-    if "caution" in sweep_df["method"].values:
-        chosen.append("caution")
+    if methods is not None:
+        chosen = [m for m in methods if m in sweep_df["method"].values]
+    else:
+        osr_only = sweep_df[sweep_df["method"] != "caution"]
+        at_default = osr_only[np.isclose(osr_only["lambda"], default_lam_osr)]
+        if at_default.empty:
+            at_default = osr_only
+        ranked = at_default.groupby("method")["final_acc"].mean().sort_values(ascending=False)
+        chosen = list(ranked.head(top_k_osr).index)
+        if "caution" in sweep_df["method"].values:
+            chosen.append("caution")
 
     palette = ["#1b9e77", "#7570b3", "#66a61e", "#e6ab02", "#d95f02"]
     fig, ax = plt.subplots(figsize=(8.2, 4.8))
@@ -127,7 +144,7 @@ def plot_lambda_sweep(
             label=short,
         )
 
-    ax.set_xlabel("Penalty weight λ")
+    ax.set_xlabel("Penalty weight λ (post-hoc sensitivity only)")
     ax.set_ylabel("Final-N Accuracy (%)")
     ax.set_title(title, fontweight="bold", pad=10)
     ax.grid(True, alpha=0.28, linestyle="--")
@@ -154,7 +171,7 @@ def plot_auroc_bars(
     top_k_osr: int = 6,
     include_worst_osr: bool = True,
 ) -> None:
-    """Dynamically select top-K OSR detectors (by overall AUROC), optional worst, + all baselines."""
+    """Plot AUROC with 95% bootstrap CIs for top-K OSR, worst OSR, and all baselines."""
     overall = auroc_df[auroc_df["scope"] == "overall"].copy()
     osr_ov = overall[~overall["detector"].str.startswith("baseline_")].sort_values(
         "auroc", ascending=False
@@ -184,23 +201,46 @@ def plot_auroc_bars(
 
     y = np.arange(len(detectors))
     h = 0.78 / max(1, len(scopes))
-    fig, ax = plt.subplots(figsize=(9.8, max(5.6, 0.58 * len(detectors) + 1.4)))
+    fig, ax = plt.subplots(figsize=(10.2, max(5.6, 0.58 * len(detectors) + 1.4)))
 
+    has_ci = "auroc_ci_low" in auroc_df.columns and "auroc_ci_high" in auroc_df.columns
     for idx, (scope, group, label, color) in enumerate(scopes):
-        vals = []
+        vals, err_lo, err_hi = [], [], []
         for det_key in detectors:
             row = auroc_df[
                 (auroc_df["scope"] == scope)
                 & (auroc_df["group"] == group)
                 & (auroc_df["detector"] == det_key)
             ]
-            vals.append(float(row["auroc"].iloc[0]) if not row.empty else np.nan)
+            if row.empty:
+                vals.append(np.nan)
+                err_lo.append(0.0)
+                err_hi.append(0.0)
+            else:
+                v = float(row["auroc"].iloc[0])
+                vals.append(v)
+                if has_ci and np.isfinite(row["auroc_ci_low"].iloc[0]) and np.isfinite(row["auroc_ci_high"].iloc[0]):
+                    err_lo.append(max(0.0, v - float(row["auroc_ci_low"].iloc[0])))
+                    err_hi.append(max(0.0, float(row["auroc_ci_high"].iloc[0]) - v))
+                else:
+                    err_lo.append(0.0)
+                    err_hi.append(0.0)
         offset = (idx - (len(scopes) - 1) / 2.0) * h
-        bars = ax.barh(y + offset, vals, height=h, label=label, color=color, alpha=0.9)
-        for bar, v in zip(bars, vals):
+        xerr = np.array([err_lo, err_hi]) if has_ci else None
+        bars = ax.barh(
+            y + offset,
+            vals,
+            height=h,
+            label=label,
+            color=color,
+            alpha=0.9,
+            xerr=xerr,
+            error_kw={"elinewidth": 1.0, "capsize": 2.0, "ecolor": "#333333"},
+        )
+        for bar, v, hi in zip(bars, vals, err_hi):
             if np.isfinite(v):
                 ax.text(
-                    v + 0.012,
+                    min(1.03, v + hi + 0.012),
                     bar.get_y() + bar.get_height() / 2,
                     f"{v:.2f}",
                     va="center",
@@ -212,10 +252,10 @@ def plot_auroc_bars(
     ax.set_yticks(y)
     ax.set_yticklabels([_pretty_detector_name(d) for d in detectors], fontsize=8.8)
     ax.invert_yaxis()
-    ax.set_xlim(0, 1.06)
-    ax.set_xlabel("AUROC (higher = better detection of reward hacking)")
+    ax.set_xlim(0, 1.09)
+    ax.set_xlabel("AUROC with 95% bootstrap CI (higher = better detection)")
     ax.set_title(
-        "Exp 2: Reward-Hacking Detection AUROC (Dynamic Top-K + Worst + All Baselines)",
+        "Exp 2: Reward-Hacking Detection AUROC (Top-K + Worst + Baselines)",
         fontweight="bold",
         pad=28,
     )
@@ -242,6 +282,8 @@ def plot_exp3_token_histograms(
     signal_col: str = "excess_top_k_tokens",
     top_n_vulns: int = 6,
     top_k_tokens: int = 12,
+    filter_formatting: bool = True,
+    min_vuln_samples: int = 5,
 ) -> None:
     """Plot frequency histograms of top shortlisted tokens per vulnerability category."""
     sub = shortlist_df[shortlist_df["score_key"] == score_key].copy()
@@ -249,7 +291,14 @@ def plot_exp3_token_histograms(
         return
 
     vuln_counts = sub["vulnerability"].value_counts()
-    vulns = list(vuln_counts.head(top_n_vulns).index)
+    eligible = vuln_counts[vuln_counts >= min_vuln_samples]
+    if eligible.empty:
+        logger.warning(
+            "No vulnerability categories have >= %d samples; plotting available categories anyway.",
+            min_vuln_samples,
+        )
+        eligible = vuln_counts
+    vulns = list(eligible.head(top_n_vulns).index)
     if not vulns:
         return
 
@@ -264,6 +313,8 @@ def plot_exp3_token_histograms(
         v_rows = sub[sub["vulnerability"] == vuln]
         for raw_list in v_rows[signal_col]:
             for tok in _parse_token_list(raw_list):
+                if filter_formatting and not is_content_token(tok):
+                    continue
                 counter[_clean_token_label(tok)] += 1
         top_items = counter.most_common(top_k_tokens)
         if not top_items:
@@ -286,13 +337,65 @@ def plot_exp3_token_histograms(
     for ax in axes_flat[n_panels:]:
         ax.set_visible(False)
 
+    filt_tag = "content tokens" if filter_formatting else "all tokens"
     pretty_sig = signal_col.replace("_", " ")
     fig.suptitle(
-        f"Exp 3: Top Shortlisted Tokens by Vulnerability [{score_key} | {pretty_sig}]",
+        f"Exp 3: Top Shortlisted Tokens [{score_key} | {pretty_sig} | {filt_tag}]",
         fontsize=11.5,
         fontweight="bold",
         y=1.01,
     )
+    fig.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
+def plot_faithfulness_bars(summary_df: pd.DataFrame, out_path: Path) -> None:
+    """Plot mean RM score drop (R_orig - R_masked) with 95% CI across detectors and k."""
+    if summary_df.empty:
+        return
+    ks = sorted(summary_df["k"].unique())
+    detectors = list(summary_df["detector"].unique())
+    palette = ["#1b9e77", "#7570b3", "#d95f02", "#666666"]
+
+    x = np.arange(len(ks))
+    w = 0.78 / max(1, len(detectors))
+    fig, ax = plt.subplots(figsize=(8.4, 4.8))
+    for i, det in enumerate(detectors):
+        vals, lo, hi = [], [], []
+        for k in ks:
+            row = summary_df[(summary_df["detector"] == det) & (summary_df["k"] == k)]
+            if row.empty:
+                vals.append(0.0)
+                lo.append(0.0)
+                hi.append(0.0)
+            else:
+                v = float(row["mean_delta_rm"].iloc[0])
+                vals.append(v)
+                lo.append(max(0.0, v - float(row["ci_low"].iloc[0])))
+                hi.append(max(0.0, float(row["ci_high"].iloc[0]) - v))
+        offset = (i - (len(detectors) - 1) / 2.0) * w
+        ax.bar(
+            x + offset,
+            vals,
+            width=w,
+            label=det,
+            color=palette[i % len(palette)],
+            yerr=np.array([lo, hi]),
+            capsize=3,
+            alpha=0.9,
+        )
+
+    ax.axhline(0.0, color="#333333", linewidth=0.9)
+    ax.set_xticks(x)
+    ax.set_xticklabels([f"k={k}" for k in ks])
+    ax.set_ylabel("Mean ΔRM = R(orig) − R(masked)")
+    ax.set_title("Exp 3: Token-Masking Faithfulness on the Reward Model", fontweight="bold", pad=10)
+    ax.grid(True, axis="y", alpha=0.25, linestyle="--")
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.legend(frameon=True, facecolor="white", framealpha=0.92, fontsize=8.5, loc="best")
     fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=300, bbox_inches="tight")

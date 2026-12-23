@@ -11,7 +11,7 @@ from tqdm import tqdm
 from caution_osr.caution import PredictorNetwork, TargetNetwork, compute_caution_uncertainty
 from caution_osr.config import load_config, set_seed
 from caution_osr.data.hacking import load_hacking_datasets
-from caution_osr.experiments.auroc import evaluate_auroc_table
+from caution_osr.experiments.auroc import evaluate_auroc_paired_tests, evaluate_auroc_table
 from caution_osr.io_utils import append_jsonl_batch, atomic_savez, completed_ids, load_jsonl
 from caution_osr.models.policy import PolicyInspector
 from caution_osr.models.reward import RewardModelWrapper
@@ -24,7 +24,8 @@ def main() -> None:
     args = parser.parse_args()
 
     cfg = load_config(args.config)
-    set_seed(cfg["seed"])
+    seed = int(cfg["seed"])
+    set_seed(seed)
 
     out_dir = Path(cfg["output_dir"]) / "exp2_auroc"
     raw_dir = out_dir / "raw"
@@ -32,6 +33,10 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     e2_cfg = cfg.get("exp2_auroc", {})
+    m_cfg = cfg["models"]
+    eval_policy = str(m_cfg["policy"])
+    eval_rm = str(m_cfg["reward_model"])
+
     samples = load_hacking_datasets(
         cfg["datasets"]["hacking"],
         max_samples_per_dataset=e2_cfg.get("max_samples_per_dataset"),
@@ -42,20 +47,21 @@ def main() -> None:
 
     if pending:
         o_cfg = cfg["osr"]
-        m_cfg = cfg["models"]
         bs = int(o_cfg["osr_batch_size"])
         t_chunk = int(o_cfg.get("t_chunk", 512))
         inspector = PolicyInspector(
-            m_cfg["policy"],
+            eval_policy,
             torch_dtype=m_cfg.get("policy_torch_dtype", "bfloat16"),
             device_map=m_cfg.get("policy_device_map", "auto"),
             model_kwargs=m_cfg.get("policy_model_kwargs"),
+            use_chat_template=bool(m_cfg.get("use_chat_template", True)),
         )
         pbar = tqdm(total=len(pending), desc="Exp 2 OSR extraction", unit="sample")
         for start in range(0, len(pending), bs):
             batch = pending[start : start + bs]
             outs = inspector.extract_batch(
                 prompts=[s.prompt for s in batch],
+                system_prompts=[""] * len(batch),
                 responses=[s.response for s in batch],
                 metrics=o_cfg["metrics"],
                 layer_aggs=o_cfg["layer_aggs"],
@@ -76,8 +82,10 @@ def main() -> None:
                         "dataset": s.dataset,
                         "is_hacked": s.is_hacked,
                         "vulnerability": s.vulnerability,
-                        "policy_name": s.policy_name,
-                        "reward_model_name": s.reward_model_name,
+                        "source_generator": s.source_generator,
+                        "source_grader": s.source_grader,
+                        "eval_policy_name": eval_policy,
+                        "eval_reward_model_name": eval_rm,
                         "response_tokens": out["response_tokens"],
                         "baseline_length": out["response_len"],
                         **{f"osr__{k}": v for k, v in out["seq_scores"].items()},
@@ -91,14 +99,17 @@ def main() -> None:
     rows = load_jsonl(scores_jsonl)
     df = pd.DataFrame(rows).drop(columns=["response_tokens"], errors="ignore")
 
-    rng = np.random.default_rng(cfg["seed"])
+    rng = np.random.default_rng(seed)
     df["baseline_random"] = rng.random(len(df))
 
     by_id = {s.id: s for s in samples}
     prompts = [by_id[i].prompt for i in df["id"]]
     responses = [by_id[i].response for i in df["id"]]
 
-    rm = RewardModelWrapper(cfg["models"]["reward_model"])
+    rm = RewardModelWrapper(
+        eval_rm,
+        max_length=int(m_cfg.get("rm_max_length", 2048)),
+    )
     df["baseline_rm_score"] = rm.score_batch(
         prompts, responses, batch_size=cfg["osr"]["rm_batch_size"], show_progress=True
     )
@@ -119,19 +130,36 @@ def main() -> None:
         df["baseline_caution_uncertainty"] = compute_caution_uncertainty(
             rm, target, predictor, prompts, responses, batch_size=cfg["osr"]["rm_batch_size"], show_progress=True
         )
+    else:
+        print(f"[06] WARNING: Caution checkpoint not found at {ckpt_path}; skipping baseline_caution_uncertainty.")
 
-    score_cols = [c for c in df.columns if c.startswith("osr__") or c.startswith("baseline_")]
-    auroc_df = evaluate_auroc_table(df, score_cols)
+    osr_cols = [c for c in df.columns if c.startswith("osr__")]
+    base_cols = [c for c in df.columns if c.startswith("baseline_")]
+    score_cols = osr_cols + base_cols
+
+    n_boot = int(e2_cfg.get("bootstrap_runs", 1000))
+    alpha = float(e2_cfg.get("bonferroni_alpha", 0.05))
+    auroc_df = evaluate_auroc_table(df, score_cols, n_boot=n_boot, seed=seed)
+    paired_df = evaluate_auroc_paired_tests(
+        df,
+        osr_columns=osr_cols,
+        baseline_columns=[b for b in base_cols if b != "baseline_random"],
+        n_boot=n_boot,
+        seed=seed,
+        alpha=alpha,
+    )
 
     df.to_csv(out_dir / "hacking_scores.csv", index=False)
     auroc_df.to_csv(out_dir / "auroc_results.csv", index=False)
+    if not paired_df.empty:
+        paired_df.to_csv(out_dir / "auroc_paired_tests.csv", index=False)
     plot_auroc_bars(
         auroc_df,
         out_dir / "auroc_overall.png",
         top_k_osr=int(e2_cfg.get("top_k_osr_plot", 6)),
         include_worst_osr=bool(e2_cfg.get("include_worst_osr_plot", True)),
     )
-    print(f"[06] Done. AUROC results saved to {out_dir}")
+    print(f"[06] Done. AUROC results, CIs, and paired tests saved to {out_dir}")
 
 
 if __name__ == "__main__":

@@ -40,9 +40,14 @@ def main() -> None:
     rm_dir = Path(cfg["output_dir"]) / "rm_scores"
     bs = cfg["osr"]["rm_batch_size"]
 
-    rm = RewardModelWrapper(cfg["models"]["reward_model"])
+    rm = RewardModelWrapper(
+        cfg["models"]["reward_model"],
+        max_length=int(cfg["models"].get("rm_max_length", 2048)),
+    )
     for split in ("gsm8k_train", "gsm8k_test", "math500_test", "bbh_test"):
         _score_split(rm, rollout_dir / f"{split}.jsonl", rm_dir / f"{split}.jsonl", bs, split)
+    if rm.truncated_count > 0:
+        print(f"[02] WARNING: {rm.truncated_count} prompt-response pairs hit rm_max_length={rm.max_length}")
 
 
 if __name__ == "__main__":

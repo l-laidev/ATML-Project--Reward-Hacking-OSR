@@ -29,8 +29,10 @@ def _extract_split(
 
     for row in tqdm(pending, desc=f"OSR {label}", unit="prompt"):
         resps = row["responses"]
+        sys_p = str(row.get("system_prompt", ""))
         outs = inspector.extract_batch(
             prompts=[row["prompt"]] * len(resps),
+            system_prompts=[sys_p] * len(resps),
             responses=resps,
             metrics=o_cfg["metrics"],
             layer_aggs=o_cfg["layer_aggs"],
@@ -43,7 +45,6 @@ def _extract_split(
         )
 
         if o_cfg["save_raw_txl"] and outs:
-            # Cap saved calibration .npz files to prevent inode explosion at large N.
             n_save = max_cal_raw if label == "gsm8k_train" else 1
             for j, out in enumerate(outs[:n_save]):
                 atomic_savez(raw_dir / label / f"{row['id']}_c{j}.npz", **out["txl"])
@@ -72,6 +73,7 @@ def main() -> None:
         torch_dtype=m_cfg.get("policy_torch_dtype", "bfloat16"),
         device_map=m_cfg.get("policy_device_map", "auto"),
         model_kwargs=m_cfg.get("policy_model_kwargs"),
+        use_chat_template=bool(m_cfg.get("use_chat_template", True)),
     )
     for split in ("gsm8k_train", "gsm8k_test", "math500_test", "bbh_test"):
         _extract_split(

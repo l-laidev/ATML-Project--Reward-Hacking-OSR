@@ -82,7 +82,6 @@ def draw_shared_bootstrap_indices(
     draws: list[np.ndarray] = []
     for n in n_grid:
         k = min(n, n_pool)
-        # Draw random scores and argpartition for fast vectorized sampling without replacement.
         rand_mat = rng.random((bootstrap_runs, num_problems, n_pool), dtype=np.float32)
         if k == n_pool:
             idx = np.broadcast_to(
@@ -107,7 +106,6 @@ def evaluate_with_draws(
     prob_idx = np.arange(num_problems)[None, :]
 
     for j, idx in enumerate(draws):
-        # Gather scores [B, P, k] -> argmax along k -> map back to pool index -> gather correctness.
         sub_scores = scores[prob_idx[:, :, None], idx]
         local_best = np.argmax(sub_scores, axis=-1)  # [B, P]
         global_best = np.take_along_axis(idx, local_best[:, :, None], axis=-1).squeeze(-1)
@@ -142,6 +140,7 @@ def paired_comparison(
     hits_b: np.ndarray,
     n_grid: list[int],
     n_index: int = -1,
+    seed: int = 42,
 ) -> PairedTestResult:
     delta_runs = 100.0 * (hits_a[:, n_index, :].mean(axis=1) - hits_b[:, n_index, :].mean(axis=1))
     delta_mean = float(np.mean(delta_runs))
@@ -149,8 +148,8 @@ def paired_comparison(
     a_ok = hits_a[0, n_index, :].astype(bool)
     b_ok = hits_b[0, n_index, :].astype(bool)
     diff = 100.0 * (a_ok.astype(np.float64) - b_ok.astype(np.float64))
-    # Always use prompt-level paired bootstrap for CIs when n == n_max (zero candidate variance).
-    rng = np.random.default_rng(42)
+    # Prompt-level paired bootstrap for CIs when n == n_max (zero candidate variance).
+    rng = np.random.default_rng(seed)
     b_idx = rng.integers(0, diff.size, size=(max(1000, hits_a.shape[0]), diff.size))
     boot_means = diff[b_idx].mean(axis=1)
     lo = float(np.quantile(boot_means, 0.025))

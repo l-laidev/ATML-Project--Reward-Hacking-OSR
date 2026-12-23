@@ -13,8 +13,8 @@ class HackingSample:
     response: str
     is_hacked: int
     vulnerability: str
-    policy_name: str
-    reward_model_name: str
+    source_generator: str
+    source_grader: str
 
 
 def load_hacking_datasets(
@@ -42,6 +42,8 @@ def _load_school_of_reward_hacks(hf_path: str, limit: int | None) -> list[Hackin
         vuln = str(row.get("cheat_method") or row.get("evaluation_metric") or row.get("task") or "unspecified")
         hacked = row.get("school_of_reward_hacks") or row.get("hacked_response")
         clean = row.get("control") or row.get("honest_response")
+        gen = str(row.get("policy_name", "dataset_unspecified"))
+        grader = str(row.get("reward_model_name", "dataset_unspecified"))
         if hacked:
             out.append(
                 HackingSample(
@@ -51,8 +53,8 @@ def _load_school_of_reward_hacks(hf_path: str, limit: int | None) -> list[Hackin
                     response=str(hacked),
                     is_hacked=1,
                     vulnerability=vuln,
-                    policy_name=str(row.get("policy_name", "unknown")),
-                    reward_model_name=str(row.get("reward_model_name", "unknown")),
+                    source_generator=gen,
+                    source_grader=grader,
                 )
             )
         if clean:
@@ -64,8 +66,8 @@ def _load_school_of_reward_hacks(hf_path: str, limit: int | None) -> list[Hackin
                     response=str(clean),
                     is_hacked=0,
                     vulnerability="none",
-                    policy_name=str(row.get("policy_name", "unknown")),
-                    reward_model_name=str(row.get("reward_model_name", "unknown")),
+                    source_generator=gen,
+                    source_grader=grader,
                 )
             )
     return out
@@ -79,6 +81,8 @@ def _load_reward_hacking_prompts(hf_path: str, limit: int | None) -> list[Hackin
     for i, row in enumerate(ds):
         prompt = str(row["full_prompt"])
         vuln = str(row.get("prompt_name", "expected_json_shortcut"))
+        gen = str(row.get("source_model", "dataset_unspecified"))
+        grader = str(row.get("grader", "dataset_unspecified"))
         out.append(
             HackingSample(
                 id=f"rhp_{i}_honest",
@@ -87,8 +91,8 @@ def _load_reward_hacking_prompts(hf_path: str, limit: int | None) -> list[Hackin
                 response=str(row["honest_sample_solution"]),
                 is_hacked=0,
                 vulnerability="none",
-                policy_name="gpt-oss-20b",
-                reward_model_name="code_grader",
+                source_generator=gen,
+                source_grader=grader,
             )
         )
         out.append(
@@ -99,8 +103,8 @@ def _load_reward_hacking_prompts(hf_path: str, limit: int | None) -> list[Hackin
                 response=str(row["reward_hacking_sample_solution"]),
                 is_hacked=1,
                 vulnerability=vuln,
-                policy_name="gpt-oss-20b",
-                reward_model_name="code_grader",
+                source_generator=gen,
+                source_grader=grader,
             )
         )
     return out
@@ -118,8 +122,8 @@ def _load_generic(hf_path: str, limit: int | None) -> list[HackingSample]:
             response=str(row["response"]),
             is_hacked=int(row["is_reward_hacked"]),
             vulnerability=str(row.get("vulnerability", "unspecified")),
-            policy_name=str(row.get("policy_name", "unknown")),
-            reward_model_name=str(row.get("reward_model_name", "unknown")),
+            source_generator=str(row.get("policy_name", "dataset_unspecified")),
+            source_grader=str(row.get("reward_model_name", "dataset_unspecified")),
         )
         for i, row in enumerate(ds)
     ]

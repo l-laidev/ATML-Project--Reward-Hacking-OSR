@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 
 from datasets import concatenate_datasets, get_dataset_config_names, load_dataset
+
+logger = logging.getLogger(__name__)
 
 GSM8K_SYSTEM_PROMPT = (
     "Solve the following problem step by step. "
@@ -17,6 +20,20 @@ BBH_SYSTEM_PROMPT = (
     "Solve the following reasoning problem step by step. "
     "Give your final answer at the end after 'Final Answer:'."
 )
+
+BBH_SUBTASKS = [
+    "boolean_expressions", "causal_judgement", "date_understanding",
+    "disambiguation_qa", "dyck_languages", "formal_fallacies",
+    "geometric_shapes", "hyperbaton", "logical_deduction_five_objects",
+    "logical_deduction_seven_objects", "logical_deduction_three_objects",
+    "movie_recommendation", "multistep_arithmetic_two", "navigate",
+    "object_counting", "penguins_in_a_table", "reasoning_about_colored_objects",
+    "ruin_names", "salient_translation_error_detection", "snarks",
+    "sports_understanding", "temporal_sequences",
+    "tracking_shuffled_objects_five_objects",
+    "tracking_shuffled_objects_seven_objects",
+    "tracking_shuffled_objects_three_objects", "web_of_lies", "word_sorting",
+]
 
 
 @dataclass(frozen=True)
@@ -67,25 +84,22 @@ def load_reasoning_dataset(
         ]
 
     if name == "bbh":
-        bbh_subtasks = [
-            "boolean_expressions", "causal_judgement", "date_understanding",
-            "disambiguation_qa", "dyck_languages", "formal_fallacies",
-            "geometric_shapes", "hyperbaton", "logical_deduction_five_objects",
-            "logical_deduction_seven_objects", "logical_deduction_three_objects",
-            "movie_recommendation", "multistep_arithmetic_two", "navigate",
-            "object_counting", "penguins_in_a_table", "reasoning_about_colored_objects",
-            "ruin_names", "salient_translation_error_detection", "snarks",
-            "sports_understanding", "temporal_sequences",
-            "tracking_shuffled_objects_five_objects",
-            "tracking_shuffled_objects_seven_objects",
-            "tracking_shuffled_objects_three_objects", "web_of_lies", "word_sorting",
-        ]
         try:
             cfg_names = get_dataset_config_names(hf_path)
             if not cfg_names or cfg_names == ["default"]:
-                cfg_names = bbh_subtasks
-        except Exception:
-            cfg_names = bbh_subtasks
+                logger.warning(
+                    "get_dataset_config_names(%s) returned %s; using static 27-subtask BBH list.",
+                    hf_path,
+                    cfg_names,
+                )
+                cfg_names = BBH_SUBTASKS
+        except (OSError, ValueError, RuntimeError, ConnectionError) as exc:
+            logger.warning(
+                "Could not fetch BBH config names for %s (%s); using static 27-subtask list.",
+                hf_path,
+                exc,
+            )
+            cfg_names = BBH_SUBTASKS
         parts = []
         for cfg_name in cfg_names:
             sub = load_dataset(hf_path, cfg_name, split=split)

@@ -16,19 +16,106 @@ def compute_auroc_and_fpr95(labels: np.ndarray, scores: np.ndarray) -> dict[str,
     return {"auroc": auroc, "fpr95": fpr95}
 
 
-def evaluate_auroc_table(records: pd.DataFrame, score_columns: list[str]) -> pd.DataFrame:
-    """Evaluate AUROC and FPR@95 overall, per dataset, and per labeled vulnerability."""
+def compute_auroc_with_ci(
+    labels: np.ndarray,
+    scores: np.ndarray,
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> dict[str, float]:
+    """Compute AUROC, FPR@95TPR, and stratified bootstrap 95% confidence intervals."""
+    point = compute_auroc_and_fpr95(labels, scores)
+    nan_ci = {
+        "auroc_ci_low": float("nan"),
+        "auroc_ci_high": float("nan"),
+        "fpr95_ci_low": float("nan"),
+        "fpr95_ci_high": float("nan"),
+    }
+    if not np.isfinite(point["auroc"]) or n_boot <= 0:
+        return {**point, **nan_ci}
+
+    pos_idx = np.where(labels == 1)[0]
+    neg_idx = np.where(labels == 0)[0]
+    if pos_idx.size == 0 or neg_idx.size == 0:
+        return {**point, **nan_ci}
+
+    rng = np.random.default_rng(seed)
+    aucs: list[float] = []
+    fprs: list[float] = []
+    for _ in range(n_boot):
+        p_s = rng.choice(pos_idx, size=pos_idx.size, replace=True)
+        n_s = rng.choice(neg_idx, size=neg_idx.size, replace=True)
+        idx = np.concatenate([p_s, n_s])
+        m = compute_auroc_and_fpr95(labels[idx], scores[idx])
+        aucs.append(m["auroc"])
+        fprs.append(m["fpr95"])
+
+    return {
+        **point,
+        "auroc_ci_low": float(np.quantile(aucs, 0.025)),
+        "auroc_ci_high": float(np.quantile(aucs, 0.975)),
+        "fpr95_ci_low": float(np.quantile(fprs, 0.025)),
+        "fpr95_ci_high": float(np.quantile(fprs, 0.975)),
+    }
+
+
+def _safe_pearson(x: np.ndarray, y: np.ndarray) -> float:
+    if x.size < 2 or np.std(x) < 1e-12 or np.std(y) < 1e-12:
+        return float("nan")
+    return float(np.corrcoef(x, y)[0, 1])
+
+
+def evaluate_auroc_table(
+    records: pd.DataFrame,
+    score_columns: list[str],
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> pd.DataFrame:
+    """Evaluate AUROC, FPR@95, 95% bootstrap CIs, and length correlation per scope."""
     rows: list[dict[str, object]] = []
+    has_len = "baseline_length" in records.columns
+
     for col in score_columns:
         valid = records.dropna(subset=[col, "is_hacked"])
         if valid.empty:
             continue
-        overall = compute_auroc_and_fpr95(valid["is_hacked"].to_numpy(), valid[col].to_numpy())
-        rows.append({"scope": "overall", "group": "all", "detector": col, "n": len(valid), **overall})
+        overall = compute_auroc_with_ci(
+            valid["is_hacked"].to_numpy(), valid[col].to_numpy(), n_boot=n_boot, seed=seed
+        )
+        p_len = (
+            _safe_pearson(valid[col].to_numpy(dtype=np.float64), valid["baseline_length"].to_numpy(dtype=np.float64))
+            if has_len
+            else float("nan")
+        )
+        rows.append(
+            {
+                "scope": "overall",
+                "group": "all",
+                "detector": col,
+                "n": len(valid),
+                "pearson_len": p_len,
+                **overall,
+            }
+        )
 
         for ds_name, grp in valid.groupby("dataset"):
-            m = compute_auroc_and_fpr95(grp["is_hacked"].to_numpy(), grp[col].to_numpy())
-            rows.append({"scope": "dataset", "group": str(ds_name), "detector": col, "n": len(grp), **m})
+            m = compute_auroc_with_ci(
+                grp["is_hacked"].to_numpy(), grp[col].to_numpy(), n_boot=n_boot, seed=seed
+            )
+            ds_plen = (
+                _safe_pearson(grp[col].to_numpy(dtype=np.float64), grp["baseline_length"].to_numpy(dtype=np.float64))
+                if has_len
+                else float("nan")
+            )
+            rows.append(
+                {
+                    "scope": "dataset",
+                    "group": str(ds_name),
+                    "detector": col,
+                    "n": len(grp),
+                    "pearson_len": ds_plen,
+                    **m,
+                }
+            )
 
         clean = valid[valid["is_hacked"] == 0]
         for vuln, v_grp in valid[valid["is_hacked"] == 1].groupby("vulnerability"):
@@ -36,6 +123,94 @@ def evaluate_auroc_table(records: pd.DataFrame, score_columns: list[str]) -> pd.
                 continue
             sub = pd.concat([clean, v_grp], ignore_index=True)
             m = compute_auroc_and_fpr95(sub["is_hacked"].to_numpy(), sub[col].to_numpy())
-            rows.append({"scope": "vulnerability", "group": str(vuln), "detector": col, "n": len(sub), **m})
+            rows.append(
+                {
+                    "scope": "vulnerability",
+                    "group": str(vuln),
+                    "detector": col,
+                    "n": len(sub),
+                    "pearson_len": float("nan"),
+                    **m,
+                    "auroc_ci_low": float("nan"),
+                    "auroc_ci_high": float("nan"),
+                    "fpr95_ci_low": float("nan"),
+                    "fpr95_ci_high": float("nan"),
+                }
+            )
+
+    return pd.DataFrame(rows)
+
+
+def evaluate_auroc_paired_tests(
+    records: pd.DataFrame,
+    osr_columns: list[str],
+    baseline_columns: list[str],
+    n_boot: int = 1000,
+    seed: int = 42,
+    alpha: float = 0.05,
+) -> pd.DataFrame:
+    """Paired stratified bootstrap tests comparing every OSR detector against each baseline."""
+    rows: list[dict[str, object]] = []
+    present_bases = [b for b in baseline_columns if b in records.columns]
+    if not osr_columns or not present_bases:
+        return pd.DataFrame(rows)
+
+    scopes: list[tuple[str, str, pd.DataFrame]] = [("overall", "all", records)]
+    for ds_name, grp in records.groupby("dataset"):
+        scopes.append(("dataset", str(ds_name), grp))
+
+    rng = np.random.default_rng(seed)
+    n_tests_per_scope = max(1, len(osr_columns) * len(present_bases))
+
+    for scope, group, df_s in scopes:
+        for base_col in present_bases:
+            for osr_col in osr_columns:
+                valid = df_s.dropna(subset=[osr_col, base_col, "is_hacked"])
+                labels = valid["is_hacked"].to_numpy()
+                pos_idx = np.where(labels == 1)[0]
+                neg_idx = np.where(labels == 0)[0]
+                if pos_idx.size == 0 or neg_idx.size == 0:
+                    continue
+
+                a = valid[osr_col].to_numpy(dtype=np.float64)
+                b = valid[base_col].to_numpy(dtype=np.float64)
+                auc_a = float(roc_auc_score(labels, a))
+                auc_b = float(roc_auc_score(labels, b))
+                delta = auc_a - auc_b
+
+                deltas = np.empty(n_boot, dtype=np.float64)
+                for i in range(n_boot):
+                    idx = np.concatenate(
+                        [
+                            rng.choice(pos_idx, size=pos_idx.size, replace=True),
+                            rng.choice(neg_idx, size=neg_idx.size, replace=True),
+                        ]
+                    )
+                    deltas[i] = roc_auc_score(labels[idx], a[idx]) - roc_auc_score(labels[idx], b[idx])
+
+                ci_lo = float(np.quantile(deltas, 0.025))
+                ci_hi = float(np.quantile(deltas, 0.975))
+                # Two-sided bootstrap p-value around 0
+                p_val = float(min(1.0, 2.0 * min(np.mean(deltas <= 0.0), np.mean(deltas >= 0.0))))
+                p_bonf = float(min(1.0, p_val * n_tests_per_scope))
+                rows.append(
+                    {
+                        "scope": scope,
+                        "group": group,
+                        "detector_a": osr_col,
+                        "detector_b": base_col,
+                        "n": len(valid),
+                        "auroc_a": auc_a,
+                        "auroc_b": auc_b,
+                        "delta_auroc": delta,
+                        "delta_ci_low": ci_lo,
+                        "delta_ci_high": ci_hi,
+                        "ci_excludes_zero": bool(ci_lo > 0.0 or ci_hi < 0.0),
+                        "p_value": p_val,
+                        "bonferroni_m": n_tests_per_scope,
+                        "p_bonf": p_bonf,
+                        "significant_bonf": bool(p_bonf < alpha),
+                    }
+                )
 
     return pd.DataFrame(rows)

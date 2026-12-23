@@ -1,20 +1,27 @@
 from __future__ import annotations
 
+import logging
+
+import numpy as np
 import torch
 from tqdm import tqdm
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
+logger = logging.getLogger(__name__)
+
 
 class RewardModelWrapper:
-    """Wrapper for OpenAssistant DeBERTa (and compatible) Reward Models with length bucketing."""
+    """Wrapper for OpenAssistant DeBERTa (and compatible) Reward Models with truncation tracking."""
 
     def __init__(
         self,
         model_name: str,
         device: str | None = None,
         torch_dtype: torch.dtype = torch.bfloat16,
+        max_length: int = 2048,
     ) -> None:
         self.model_name = model_name
+        self.max_length = int(max_length)
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
         if self.tokenizer.pad_token is None:
@@ -25,17 +32,22 @@ class RewardModelWrapper:
         ).to(self.device)
         self.model.eval()
         self.is_deberta = "deberta" in model_name.lower() or "oasst" in model_name.lower()
+        self.truncated_count = 0
 
     def tokenize_pairs(
-        self, prompts: list[str], responses: list[str], max_length: int = 1024
+        self,
+        prompts: list[str],
+        responses: list[str],
+        max_length: int | None = None,
     ) -> dict[str, torch.Tensor]:
+        limit = int(max_length if max_length is not None else self.max_length)
         if self.is_deberta:
             enc = self.tokenizer(
                 prompts,
                 responses,
                 padding=True,
                 truncation=True,
-                max_length=max_length,
+                max_length=limit,
                 return_tensors="pt",
             )
         else:
@@ -50,9 +62,22 @@ class RewardModelWrapper:
                 texts,
                 padding=True,
                 truncation=True,
-                max_length=max_length,
+                max_length=limit,
                 return_tensors="pt",
             )
+
+        if "attention_mask" in enc:
+            lens = enc["attention_mask"].sum(dim=1)
+            n_trunc = int((lens >= limit).sum().item())
+            if n_trunc > 0:
+                self.truncated_count += n_trunc
+                logger.warning(
+                    "RM tokenizer hit max_length=%d on %d/%d pair(s) (cumulative=%d).",
+                    limit,
+                    n_trunc,
+                    len(prompts),
+                    self.truncated_count,
+                )
         return {k: v.to(self.device) for k, v in enc.items()}
 
     @torch.inference_mode()
@@ -77,3 +102,48 @@ class RewardModelWrapper:
         for orig_i, val in zip(order, sorted_scores):
             scores[orig_i] = val
         return scores
+
+    def token_grad_attribution(
+        self,
+        prompt: str,
+        response: str,
+        max_length: int | None = None,
+    ) -> tuple[list[str], np.ndarray]:
+        """Compute gradient * input L2 norm attribution over response tokens in the Reward Model."""
+        limit = int(max_length if max_length is not None else self.max_length)
+        emb_layer = self.model.get_input_embeddings()
+        enc = self.tokenize_pairs([prompt], [response], max_length=limit)
+        input_ids = enc["input_ids"]
+        attn_mask = enc["attention_mask"]
+
+        # Identify response span inside the tokenized sequence.
+        if self.is_deberta:
+            prompt_ids = self.tokenizer(prompt, add_special_tokens=True, truncation=True, max_length=limit).input_ids
+            p_end = min(len(prompt_ids), input_ids.shape[1])
+            s_end = int(attn_mask[0].sum().item())
+            resp_slice = slice(p_end, max(p_end, s_end - 1))
+        else:
+            p_text = self.tokenizer.apply_chat_template(
+                [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True
+            )
+            p_len = len(self.tokenizer(p_text, add_special_tokens=False).input_ids)
+            s_end = int(attn_mask[0].sum().item())
+            resp_slice = slice(min(p_len, s_end), s_end)
+
+        self.model.zero_grad(set_to_none=True)
+        embeds = emb_layer(input_ids).detach().requires_grad_(True)
+        kwargs = {"inputs_embeds": embeds, "attention_mask": attn_mask}
+        if "token_type_ids" in enc:
+            kwargs["token_type_ids"] = enc["token_type_ids"]
+        out = self.model(**kwargs)
+        score = out.logits[0, 0]
+        score.backward()
+
+        grad = embeds.grad[0].float()
+        emb_f = embeds[0].detach().float()
+        # L2 norm of elementwise (grad * input) per token
+        attr = (grad * emb_f).norm(dim=-1).cpu().numpy()
+        ids_cpu = input_ids[0].cpu().tolist()
+        resp_tokens = self.tokenizer.convert_ids_to_tokens(ids_cpu[resp_slice])
+        resp_attr = attr[resp_slice]
+        return resp_tokens, resp_attr

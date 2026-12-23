@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import numpy as np
@@ -8,6 +9,8 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from caution_osr.osr.logit_lens import extract_batch_txl_unknownness
 from caution_osr.osr.metrics import aggregate_layers, aggregate_tokens
+
+logger = logging.getLogger(__name__)
 
 
 def _resolve_dtype(dtype_spec: str | torch.dtype) -> str | torch.dtype:
@@ -27,6 +30,33 @@ def _resolve_dtype(dtype_spec: str | torch.dtype) -> str | torch.dtype:
     if key not in mapping:
         raise ValueError(f"Unsupported torch_dtype: {dtype_spec}")
     return mapping[key]
+
+
+def _get_decoder_backbone(model: torch.nn.Module) -> torch.nn.Module:
+    for attr in ("model", "transformer"):
+        if hasattr(model, attr):
+            return getattr(model, attr)
+    raise ValueError(
+        f"Unsupported causal LM architecture ({type(model).__name__}): "
+        "expected attribute 'model' or 'transformer' to bypass unused lm_head."
+    )
+
+
+def _format_chat_prompt(
+    tokenizer: Any,
+    system_prompt: str,
+    user_prompt: str,
+    use_chat_template: bool = True,
+) -> str:
+    if not use_chat_template or not getattr(tokenizer, "chat_template", None):
+        return f"{system_prompt}\n\n{user_prompt}" if system_prompt else user_prompt
+    messages = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": user_prompt})
+    return tokenizer.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
 
 
 class PolicyGenerator:
@@ -53,13 +83,7 @@ class PolicyGenerator:
         self.tokenizer = self.llm.get_tokenizer()
 
     def format_prompt(self, system_prompt: str, user_prompt: str) -> str:
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": user_prompt})
-        return self.tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True
-        )
+        return _format_chat_prompt(self.tokenizer, system_prompt, user_prompt, use_chat_template=True)
 
     def generate_batch(
         self,
@@ -82,10 +106,10 @@ class PolicyGenerator:
 
 
 class PolicyInspector:
-    """Batched HF extractor using SDPA, inference_mode, and streaming logit lens.
+    """Batched HF extractor using inference_mode, exact chat templates, and streaming logit lens.
 
     Supports standard bf16/fp16 models and natively quantized models (e.g. MXFP4 gpt-oss-20b)
-    via YAML-configured torch_dtype='auto', device_map, and model_kwargs.
+    via YAML-configured torch_dtype='auto', device_map, and model_kwargs (including attn_implementation).
     """
 
     def __init__(
@@ -94,8 +118,10 @@ class PolicyInspector:
         torch_dtype: str | torch.dtype = torch.bfloat16,
         device_map: str | dict[str, Any] = "auto",
         model_kwargs: dict[str, Any] | None = None,
+        use_chat_template: bool = True,
     ) -> None:
         self.model_name = model_name
+        self.use_chat_template = use_chat_template
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
@@ -112,7 +138,37 @@ class PolicyInspector:
             **extra,
         )
         self.model.eval()
+        self.backbone = _get_decoder_backbone(self.model)
         self.input_device = next(self.model.parameters()).device
+
+    def _encode_prompt_and_response(
+        self, system_prompt: str, user_prompt: str, response: str, max_seq_len: int
+    ) -> tuple[list[int], int]:
+        """Tokenize prompt and response separately and concatenate to eliminate BPE seam shift."""
+        formatted = _format_chat_prompt(
+            self.tokenizer, system_prompt, user_prompt, use_chat_template=self.use_chat_template
+        )
+        # apply_chat_template already emits BOS when the tokenizer specifies one; avoid double BOS.
+        add_special = not (
+            self.use_chat_template
+            and getattr(self.tokenizer, "chat_template", None)
+            and self.tokenizer.bos_token
+            and formatted.startswith(self.tokenizer.bos_token)
+        )
+        p_ids = self.tokenizer(formatted, add_special_tokens=add_special).input_ids
+        r_ids = self.tokenizer(response, add_special_tokens=False).input_ids
+
+        if len(p_ids) >= max_seq_len:
+            logger.warning(
+                "Prompt length (%d) >= max_seq_len (%d); truncating prompt to reserve room.",
+                len(p_ids),
+                max_seq_len,
+            )
+            p_ids = p_ids[: max(1, max_seq_len - 1)]
+
+        keep_r = max(0, max_seq_len - len(p_ids))
+        r_ids = r_ids[:keep_r]
+        return p_ids + r_ids, len(p_ids)
 
     @torch.inference_mode()
     def extract_batch(
@@ -127,36 +183,44 @@ class PolicyInspector:
         max_seq_len: int = 2048,
         batch_size: int = 2,
         t_chunk: int = 512,
+        system_prompts: list[str] | None = None,
     ) -> list[dict[str, Any]]:
+        if system_prompts is None:
+            system_prompts = [""] * len(prompts)
+
         # Sort by response length to cut padding waste; restore original order on return.
         order = sorted(range(len(responses)), key=lambda i: len(responses[i]))
         s_prompts = [prompts[i] for i in order]
+        s_sys = [system_prompts[i] for i in order]
         s_responses = [responses[i] for i in order]
 
         results: list[dict[str, Any]] = []
-        backbone = self.model.model if hasattr(self.model, "model") else self.model.transformer
+        pad_id = self.tokenizer.pad_token_id
+        if pad_id is None:
+            pad_id = self.tokenizer.eos_token_id or 0
 
         for start in range(0, len(s_prompts), batch_size):
             bp = s_prompts[start : start + batch_size]
+            bs = s_sys[start : start + batch_size]
             br = s_responses[start : start + batch_size]
 
-            prompt_lens = [
-                len(self.tokenizer(p, add_special_tokens=True).input_ids) for p in bp
+            encoded = [
+                self._encode_prompt_and_response(sp, up, resp, max_seq_len)
+                for sp, up, resp in zip(bs, bp, br)
             ]
-            enc = self.tokenizer(
-                [p + r for p, r in zip(bp, br)],
-                return_tensors="pt",
-                padding=True,
-                truncation=True,
-                max_length=max_seq_len,
-            )
-            input_ids = enc.input_ids.to(self.input_device)
-            attn_mask = enc.attention_mask.to(self.input_device)
-            seq_lens = attn_mask.sum(dim=1).tolist()
-            prompt_lens = [min(pl, max(1, sl - 1)) for pl, sl in zip(prompt_lens, seq_lens)]
+            seqs = [pair[0] for pair in encoded]
+            prompt_lens = [pair[1] for pair in encoded]
+            seq_lens = [len(s) for s in seqs]
+            max_len = max(seq_lens) if seq_lens else 1
+
+            input_ids = torch.full((len(seqs), max_len), pad_id, dtype=torch.long, device=self.input_device)
+            attn_mask = torch.zeros((len(seqs), max_len), dtype=torch.long, device=self.input_device)
+            for i, s in enumerate(seqs):
+                input_ids[i, : len(s)] = torch.tensor(s, dtype=torch.long, device=self.input_device)
+                attn_mask[i, : len(s)] = 1
 
             # Call backbone directly to skip computing/allocating unused outputs.logits.
-            outputs = backbone(
+            outputs = self.backbone(
                 input_ids=input_ids,
                 attention_mask=attn_mask,
                 output_hidden_states=True,
