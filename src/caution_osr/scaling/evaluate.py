@@ -66,6 +66,11 @@ def compute_selection_scores(
         assert unc_cal is not None
         return reward_cal.transform(rewards) - lam * unc_cal.transform(uncertainties)
 
+    if mode == "convex":
+        # (1 - lam) * r_z - lam * u_z
+        assert unc_cal is not None
+        return (1.0 - lam) * reward_cal.transform(rewards) - lam * unc_cal.transform(uncertainties)
+
     if mode == "sigmoid_mult":
         # Strictly monotonic sigmoid preserves reward ordering when u == 0.
         u_clipped = np.clip(uncertainties, 0.0, 1.0)

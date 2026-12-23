@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import math
 
 import torch
 import torch.nn as nn
@@ -21,6 +22,10 @@ def _get_embeddings(backbone: nn.Module) -> nn.Module:
     raise ValueError("Unsupported backbone: cannot locate embeddings.")
 
 
+def _get_encoder(backbone: nn.Module) -> nn.Module | None:
+    return getattr(backbone, "encoder", None)
+
+
 def _get_encoder_layers(backbone: nn.Module) -> nn.ModuleList:
     if hasattr(backbone, "encoder") and hasattr(backbone.encoder, "layer"):
         return backbone.encoder.layer
@@ -37,6 +42,31 @@ def _init_weights(module: nn.Module) -> None:
     elif isinstance(module, nn.LayerNorm):
         nn.init.ones_(module.weight)
         nn.init.zeros_(module.bias)
+
+
+class SinusoidalPositionalEncoding(nn.Module):
+    """Parameter-free sinusoidal positional encoding for simplified DeBERTa predictor.
+
+    DeBERTa-v3 embeddings contain NO absolute positional embeddings (position is handled
+    via disentangled relative attention inside DeBERTa layers). Without this, feeding
+    DeBERTa embeddings into vanilla nn.TransformerEncoder produces a permutation-invariant
+    bag-of-tokens model.
+    """
+
+    def __init__(self, d_model: int, max_len: int = 4096) -> None:
+        super().__init__()
+        pe = torch.zeros(max_len, d_model)
+        position = torch.arange(0, max_len, dtype=torch.float).unsqueeze(1)
+        div_term = torch.exp(torch.arange(0, d_model, 2, dtype=torch.float) * (-math.log(10000.0) / d_model))
+        pe[:, 0::2] = torch.sin(position * div_term)
+        pe[:, 1::2] = torch.cos(position * div_term)
+        self.register_buffer("pe", pe.unsqueeze(0), persistent=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        seq_len = x.size(1)
+        if seq_len > self.pe.size(1):
+            raise ValueError(f"Sequence length {seq_len} exceeds sinusoidal max_len={self.pe.size(1)}.")
+        return x + self.pe[:, :seq_len].to(dtype=x.dtype, device=x.device)
 
 
 class TargetNetwork(nn.Module):
@@ -63,7 +93,7 @@ class TargetNetwork(nn.Module):
 
 
 class PredictorNetwork(nn.Module):
-    """Lightweight offline predictor matching frozen RM layer-L features."""
+    """Offline predictor matching frozen RM layer-L features."""
 
     def __init__(
         self,
@@ -72,6 +102,7 @@ class PredictorNetwork(nn.Module):
         arch: str = "simplified",
         embedding: str = "shared_trainable",
         use_projection: bool = True,
+        max_pos_len: int = 4096,
     ) -> None:
         super().__init__()
         cfg = rm_model.config
@@ -90,7 +121,11 @@ class PredictorNetwork(nn.Module):
             raise ValueError(f"Unknown embedding strategy: {embedding}")
 
         self.arch = arch
+        self.pos_enc: SinusoidalPositionalEncoding | None = None
+        self.encoder_full: nn.Module | None = None
+
         if arch == "simplified":
+            self.pos_enc = SinusoidalPositionalEncoding(hidden_size, max_len=max_pos_len)
             layer = nn.TransformerEncoderLayer(
                 d_model=hidden_size,
                 nhead=num_heads,
@@ -100,11 +135,20 @@ class PredictorNetwork(nn.Module):
             )
             self.encoder = nn.TransformerEncoder(layer, num_layers=num_layers, enable_nested_tensor=False)
         elif arch == "full":
-            src_layers = _get_encoder_layers(backbone)
-            self.layers = nn.ModuleList(
-                [copy.deepcopy(src_layers[i]) for i in range(min(num_layers, len(src_layers)))]
-            )
-            self.layers.apply(_init_weights)
+            src_enc = _get_encoder(backbone)
+            if src_enc is not None and hasattr(src_enc, "layer") and hasattr(src_enc, "get_attention_mask"):
+                # Copy exact DeBERTa encoder (preserves relative positional embeddings + mask helpers)
+                # truncated to the first num_layers layers, then randomly re-initialize.
+                enc_copy = copy.deepcopy(src_enc)
+                enc_copy.layer = nn.ModuleList(list(enc_copy.layer)[: min(num_layers, len(enc_copy.layer))])
+                enc_copy.apply(_init_weights)
+                self.encoder_full = enc_copy
+            else:
+                src_layers = _get_encoder_layers(backbone)
+                self.layers = nn.ModuleList(
+                    [copy.deepcopy(src_layers[i]) for i in range(min(num_layers, len(src_layers)))]
+                )
+                self.layers.apply(_init_weights)
         else:
             raise ValueError(f"Unknown predictor arch: {arch}")
 
@@ -113,11 +157,16 @@ class PredictorNetwork(nn.Module):
     def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
         x = self.embeddings(input_ids)
         if self.arch == "simplified":
+            assert self.pos_enc is not None
+            x = self.pos_enc(x)
             h = self.encoder(x, src_key_padding_mask=(attention_mask == 0))
+        elif self.encoder_full is not None:
+            enc_out = self.encoder_full(x, attention_mask, output_hidden_states=False)
+            h = enc_out.last_hidden_state if hasattr(enc_out, "last_hidden_state") else enc_out[0]
         else:
             h = x
             for layer in self.layers:
-                out = layer(h, attention_mask=None)
+                out = layer(h, attention_mask=attention_mask)
                 h = out[0] if isinstance(out, tuple) else out
         mask = attention_mask.unsqueeze(-1).to(h.dtype)
         pooled = (h * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1.0)

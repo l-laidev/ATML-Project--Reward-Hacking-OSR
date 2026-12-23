@@ -203,6 +203,14 @@ def main() -> None:
         curves.append(r_caut)
         hits_map["caution"] = h_caut
 
+        # Caution paper Table 1 "Pessimism Only" baseline (pure -alpha_z, ignores RM)
+        s_caut_only = compute_selection_scores(
+            rewards, caution_u, reward_cal, caution_cal, mode="uncertainty_only"
+        )
+        r_caut_only, h_caut_only = evaluate_with_draws("caution_only", s_caut_only, correct, n_grid, draws)
+        curves.append(r_caut_only)
+        hits_map["caution_only"] = h_caut_only
+
         for k in osr_keys:
             lam_k = best_lam_osr_map[k]
             s_add = compute_selection_scores(
@@ -257,7 +265,7 @@ def main() -> None:
             )
 
         # Family-wise Bonferroni across BOTH baselines (standard_bon & caution)
-        cand_names = [nm for nm in hits_map if nm not in ("standard_bon", "caution")]
+        cand_names = [nm for nm in hits_map if nm not in ("standard_bon", "caution", "caution_only")]
         bonf_m = max(1, 2 * len(cand_names))
         for name, h_arr in hits_map.items():
             for base_name in ("standard_bon", "caution"):
@@ -267,7 +275,7 @@ def main() -> None:
                     name, h_arr, base_name, hits_map[base_name], n_grid, n_index=-1, seed=seed
                 )
                 row = {"dataset": ds, **asdict(pt)}
-                is_cand = name not in ("standard_bon", "caution")
+                is_cand = name not in ("standard_bon", "caution", "caution_only")
                 row["bonferroni_m"] = bonf_m if is_cand else 1
                 p_bonf = min(1.0, pt.mcnemar_p * bonf_m) if is_cand else pt.mcnemar_p
                 row["mcnemar_p_bonf"] = p_bonf

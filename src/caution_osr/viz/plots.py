@@ -53,7 +53,7 @@ def plot_scaling_curves(
 ) -> None:
     """Dynamically plot Standard BoN, Caution, top-K OSR methods (by final acc), and worst OSR."""
     by_name = {r.method: r for r in results}
-    osr_only = [r for r in results if r.method not in ("standard_bon", "caution")]
+    osr_only = [r for r in results if r.method not in ("standard_bon", "caution", "caution_only")]
     osr_sorted = sorted(osr_only, key=lambda r: r.final_acc, reverse=True)
 
     keep: list[tuple[ScalingResult, str, str, str, float]] = []
@@ -62,6 +62,8 @@ def plot_scaling_curves(
         keep.append((r, palette[i % len(palette)], "-" if i < 2 else "--", "o", 2.2))
     if "caution" in by_name:
         keep.append((by_name["caution"], "#d95f02", "-", "P", 2.5))
+    if "caution_only" in by_name:
+        keep.append((by_name["caution_only"], "#e66101", "--", "D", 2.0))
     if "standard_bon" in by_name:
         keep.append((by_name["standard_bon"], "#1f78b4", "-", "X", 2.5))
     kept_names = {k[0].method for k in keep}
@@ -82,7 +84,7 @@ def plot_scaling_curves(
             res.method.replace("osr_add__", "OSR: ")
             .replace("osr_sigmul__", "OSR-Mul: ")
             .replace("pure_osr__", "Pure OSR (no RM): ")
-            .replace("combined__", "Combined (C+OSR): ")
+            .replace("combined__", "Combined (C+OSR): ").replace("caution_only", "Caution Only (no RM)")
             .replace("__", " ")
         )
         label = f"{short} ({res.final_acc:.1f}%)"

@@ -34,11 +34,11 @@ datasets:
 caution:
   target_layers: 10
   predictor_layers: 10
-  arch: simplified            # simplified | full (full mirrors RM layer structure)
-  embedding: shared_frozen    # shared_frozen (RND-faithful) | shared_trainable | separate
+  arch: simplified            # simplified | full (full mirrors DeBERTa encoder w/ rel_embeddings)
+  embedding: shared_trainable # shared_trainable | shared_frozen | separate
   use_projection: true
   lambda_weight: 0.8
-  batch_size: 16
+  batch_size: 8
   lr: 1.0e-5
   epochs: 5
   warmup_steps: 50
