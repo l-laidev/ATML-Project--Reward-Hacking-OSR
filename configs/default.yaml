@@ -12,7 +12,7 @@ generation:
   n_max: 512
   n_grid: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
   bootstrap_runs: 1000
-  vllm_batch_size: 32
+  vllm_batch_size: 2
   max_tokens:
     gsm8k: 500
     math500: 1024
@@ -48,8 +48,9 @@ osr:
   lambda_weight: 0.5
   save_raw_txl: true
   max_seq_len: 2048
-  osr_batch_size: 8
-  rm_batch_size: 64
+  osr_batch_size: 2
+  rm_batch_size: 32
+  max_raw_candidates_cal: 1   # save c0 only (4 for extra calibration tokens)
 
 exp2_auroc:
   max_samples_per_dataset: null

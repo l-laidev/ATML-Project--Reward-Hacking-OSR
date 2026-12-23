@@ -1,0 +1,12 @@
+base_config: configs/default.yaml
+output_dir: outputs_smaller_scale
+
+generation:
+  n_max: 128
+  n_grid: [1, 2, 4, 8, 16, 32, 64, 128]
+  vllm_batch_size: 2
+
+osr:
+  osr_batch_size: 2  # 4 for GSM8k
+  rm_batch_size: 8  # 16 for GSM8k
+  max_raw_candidates_cal: 1
