@@ -36,6 +36,15 @@ def _align_osr(o_rows: list[dict], ids: list[str], key: str) -> np.ndarray:
     return np.array([by_id[i]["scores"][key] for i in ids], dtype=np.float32)
 
 
+def _split_dev_test_indices(n_prompts: int, dev_fraction: float, seed: int) -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(n_prompts)
+    n_dev = max(1, int(round(n_prompts * dev_fraction)))
+    dev_idx = np.sort(perm[:n_dev])
+    test_idx = np.sort(perm[n_dev:])
+    return dev_idx, test_idx
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/default.yaml")
@@ -52,17 +61,20 @@ def main() -> None:
 
     e1_cfg = cfg.get("exp1_scaling", {})
     min_prompts = int(e1_cfg.get("min_prompts", 10))
+    use_dev_split = bool(e1_cfg.get("use_dev_split", True))
+    dev_fraction = float(e1_cfg.get("dev_fraction", 0.2))
     lam_grid = [float(x) for x in e1_cfg.get("lambda_sweep", [0.0, 0.2, 0.4, 0.5, 0.6, 0.8, 1.0])]
-    run_sensitivity = bool(e1_cfg.get("run_posthoc_lambda_sensitivity", True))
+    tune_mode = str(e1_cfg.get("lambda_tune_mode", "shared"))
+    eval_combined = bool(e1_cfg.get("eval_combined_caution_osr", True))
     bonf_alpha = float(e1_cfg.get("bonferroni_alpha", 0.05))
     top_k_plot = int(e1_cfg.get("top_k_osr_plot", 4))
 
     n_grid = cfg["generation"]["n_grid"]
     boots = cfg["generation"]["bootstrap_runs"]
-    lam_osr = float(cfg["osr"]["lambda_weight"])
-    lam_caut = float(cfg["caution"]["lambda_weight"])
+    default_lam_osr = float(cfg["osr"]["lambda_weight"])
+    default_lam_caut = float(cfg["caution"]["lambda_weight"])
 
-    # Fit calibration statistics strictly on gsm8k_train (zero test leakage)
+    # Fit z-normalization statistics strictly on gsm8k_train (zero dev/test leakage)
     cal_rm = load_jsonl(out_dir / "rm_scores" / "gsm8k_train.jsonl")
     cal_ids = [r["id"] for r in cal_rm]
     cal_rewards, _ = _align_rm(cal_rm, cal_ids)
@@ -77,7 +89,8 @@ def main() -> None:
 
     summary_rows: list[dict] = []
     paired_rows: list[dict] = []
-    sweep_rows: list[dict] = []
+    dev_sweep_rows: list[dict] = []
+    selected_lams: dict[str, dict] = {}
     all_curves: dict[str, list[dict]] = {}
 
     for ds in ("gsm8k_test", "math500_test", "bbh_test"):
@@ -89,10 +102,84 @@ def main() -> None:
             print(f"[05] Skipping {ds}: only {len(ids)} aligned prompts (< min_prompts={min_prompts})")
             continue
 
-        rewards, correct = _align_rm(rm_rows, ids)
-        caution_u = _align_caution(c_rows, ids)
-        draws = draw_shared_bootstrap_indices(rewards.shape[0], rewards.shape[1], n_grid, boots, seed)
+        rewards_all, correct_all = _align_rm(rm_rows, ids)
+        caution_all = _align_caution(c_rows, ids)
+        u_mats_all = {k: _align_osr(o_rows, ids, k) for k in osr_keys}
 
+        # 1. Deterministic dev/test split for leak-free lambda tuning
+        if use_dev_split and len(ids) >= 20:
+            dev_idx, eval_idx = _split_dev_test_indices(len(ids), dev_fraction, seed)
+            r_dev, c_dev, cu_dev = rewards_all[dev_idx], correct_all[dev_idx], caution_all[dev_idx]
+            u_dev = {k: v[dev_idx] for k, v in u_mats_all.items()}
+            rewards, correct, caution_u = rewards_all[eval_idx], correct_all[eval_idx], caution_all[eval_idx]
+            u_mats = {k: v[eval_idx] for k, v in u_mats_all.items()}
+
+            dev_draws = [
+                draw_shared_bootstrap_indices(len(dev_idx), r_dev.shape[1], [n_grid[-1]], boots, seed)[0]
+            ]
+            ds_dev_sweep: list[dict] = []
+            caut_scores_by_lam: dict[float, float] = {}
+            osr_scores_by_key_lam: dict[str, dict[float, float]] = {k: {} for k in osr_keys}
+
+            for lam in lam_grid:
+                sc_c = compute_selection_scores(r_dev, cu_dev, reward_cal, caution_cal, mode="additive", lam=lam)
+                rc, _ = evaluate_with_draws("caution", sc_c, c_dev, [n_grid[-1]], dev_draws)
+                caut_scores_by_lam[lam] = rc.final_acc
+                ds_dev_sweep.append({"dataset": ds, "method": "caution", "lambda": lam, "dev_final_acc": rc.final_acc})
+                for k in osr_keys:
+                    sc_o = compute_selection_scores(r_dev, u_dev[k], reward_cal, osr_cals[k], mode="additive", lam=lam)
+                    ro, _ = evaluate_with_draws(f"osr_add__{k}", sc_o, c_dev, [n_grid[-1]], dev_draws)
+                    osr_scores_by_key_lam[k][lam] = ro.final_acc
+                    ds_dev_sweep.append(
+                        {"dataset": ds, "method": f"osr_add__{k}", "lambda": lam, "dev_final_acc": ro.final_acc}
+                    )
+
+            best_lam_caut = max(caut_scores_by_lam, key=caut_scores_by_lam.get)  # type: ignore[arg-type]
+            if tune_mode == "per_method":
+                best_lam_osr_map = {
+                    k: max(osr_scores_by_key_lam[k], key=osr_scores_by_key_lam[k].get)  # type: ignore[arg-type]
+                    for k in osr_keys
+                }
+                shared_osr_lam = float(np.median(list(best_lam_osr_map.values())))
+            else:
+                # Shared scalar lambda: maximize mean dev final_acc across all OSR methods
+                mean_by_lam = {
+                    lam: float(np.mean([osr_scores_by_key_lam[k][lam] for k in osr_keys])) for lam in lam_grid
+                }
+                shared_osr_lam = max(mean_by_lam, key=mean_by_lam.get)  # type: ignore[arg-type]
+                best_lam_osr_map = {k: shared_osr_lam for k in osr_keys}
+
+            # Best single OSR key on dev for the combined Caution+OSR method
+            best_dev_osr_key = max(osr_keys, key=lambda k: osr_scores_by_key_lam[k][best_lam_osr_map[k]])
+
+            dev_sweep_rows.extend(ds_dev_sweep)
+            selected_lams[ds] = {
+                "n_dev": int(len(dev_idx)),
+                "n_test": int(len(eval_idx)),
+                "tune_mode": tune_mode,
+                "best_lam_caution": float(best_lam_caut),
+                "shared_best_lam_osr": float(shared_osr_lam),
+                "best_dev_osr_key": best_dev_osr_key,
+                "best_lam_osr_by_key": {k: float(v) for k, v in best_lam_osr_map.items()},
+            }
+            sweep_plot_df = pd.DataFrame(ds_dev_sweep).rename(columns={"dev_final_acc": "final_acc"})
+            plot_lambda_sweep(
+                sweep_plot_df,
+                f"Exp 1 Dev-Set λ-Sweep: {ds} (N={n_grid[-1]}, n_dev={len(dev_idx):,})",
+                fig_dir / f"dev_lambda_sweep_{ds}.png",
+                default_lam_osr=default_lam_osr,
+                top_k_osr=top_k_plot,
+            )
+            eval_tag = f"held-out test n={len(eval_idx):,}, dev n={len(dev_idx):,}"
+        else:
+            rewards, correct, caution_u, u_mats = rewards_all, correct_all, caution_all, u_mats_all
+            best_lam_caut = default_lam_caut
+            best_lam_osr_map = {k: default_lam_osr for k in osr_keys}
+            best_dev_osr_key = osr_keys[0]
+            eval_tag = f"n={len(ids):,}"
+
+        # 2. Evaluate strictly on held-out test split
+        draws = draw_shared_bootstrap_indices(rewards.shape[0], rewards.shape[1], n_grid, boots, seed)
         curves = []
         hits_map: dict[str, np.ndarray] = {}
 
@@ -102,16 +189,16 @@ def main() -> None:
         hits_map["standard_bon"] = h_bon
 
         s_caut = compute_selection_scores(
-            rewards, caution_u, reward_cal, caution_cal, mode="additive", lam=lam_caut
+            rewards, caution_u, reward_cal, caution_cal, mode="additive", lam=best_lam_caut
         )
         r_caut, h_caut = evaluate_with_draws("caution", s_caut, correct, n_grid, draws)
         curves.append(r_caut)
         hits_map["caution"] = h_caut
 
-        u_mats = {k: _align_osr(o_rows, ids, k) for k in osr_keys}
         for k in osr_keys:
+            lam_k = best_lam_osr_map[k]
             s_add = compute_selection_scores(
-                rewards, u_mats[k], reward_cal, osr_cals[k], mode="additive", lam=lam_osr
+                rewards, u_mats[k], reward_cal, osr_cals[k], mode="additive", lam=lam_k
             )
             name_add = f"osr_add__{k}"
             r_add, h_add = evaluate_with_draws(name_add, s_add, correct, n_grid, draws)
@@ -125,11 +212,24 @@ def main() -> None:
                 curves.append(r_mul)
                 hits_map[name_mul] = h_mul
 
+        if eval_combined:
+            k_best = best_dev_osr_key
+            lam_o = best_lam_osr_map[k_best]
+            s_comb = (
+                reward_cal.transform(rewards)
+                - lam_o * osr_cals[k_best].transform(u_mats[k_best])
+                - best_lam_caut * caution_cal.transform(caution_u)
+            )
+            name_comb = f"combined__{k_best}"
+            r_comb, h_comb = evaluate_with_draws(name_comb, s_comb, correct, n_grid, draws)
+            curves.append(r_comb)
+            hits_map[name_comb] = h_comb
+
         for c in curves:
             summary_rows.append(
                 {
                     "dataset": ds,
-                    "n_prompts": len(ids),
+                    "n_prompts": int(rewards.shape[0]),
                     "method": c.method,
                     "peak_acc": c.peak_acc,
                     "final_acc": c.final_acc,
@@ -138,8 +238,8 @@ def main() -> None:
             )
 
         # Family-wise Bonferroni across BOTH baselines (standard_bon & caution)
-        osr_names = [nm for nm in hits_map if nm not in ("standard_bon", "caution")]
-        bonf_m = max(1, 2 * len(osr_names))
+        cand_names = [nm for nm in hits_map if nm not in ("standard_bon", "caution")]
+        bonf_m = max(1, 2 * len(cand_names))
         for name, h_arr in hits_map.items():
             for base_name in ("standard_bon", "caution"):
                 if name == base_name:
@@ -148,9 +248,9 @@ def main() -> None:
                     name, h_arr, base_name, hits_map[base_name], n_grid, n_index=-1, seed=seed
                 )
                 row = {"dataset": ds, **asdict(pt)}
-                is_osr = name not in ("standard_bon", "caution")
-                row["bonferroni_m"] = bonf_m if is_osr else 1
-                p_bonf = min(1.0, pt.mcnemar_p * bonf_m) if is_osr else pt.mcnemar_p
+                is_cand = name not in ("standard_bon", "caution")
+                row["bonferroni_m"] = bonf_m if is_cand else 1
+                p_bonf = min(1.0, pt.mcnemar_p * bonf_m) if is_cand else pt.mcnemar_p
                 row["mcnemar_p_bonf"] = p_bonf
                 row["significant_bonf"] = bool(p_bonf < bonf_alpha)
                 paired_rows.append(row)
@@ -158,47 +258,18 @@ def main() -> None:
         all_curves[ds] = [asdict(c) for c in curves]
         plot_scaling_curves(
             curves,
-            f"Exp 1 Scaling: {ds} (n={len(ids):,})",
+            f"Exp 1 Scaling: {ds} ({eval_tag})",
             fig_dir / f"scaling_{ds}.png",
             top_k_osr=top_k_plot,
         )
 
-        # Post-hoc lambda sensitivity ONLY (never used to select lambda on test)
-        if run_sensitivity:
-            ds_sweep: list[dict] = []
-            final_idx = [draws[-1]]
-            final_n = [n_grid[-1]]
-            for lam in lam_grid:
-                sc_c = compute_selection_scores(
-                    rewards, caution_u, reward_cal, caution_cal, mode="additive", lam=lam
-                )
-                rc, _ = evaluate_with_draws("caution", sc_c, correct, final_n, final_idx)
-                ds_sweep.append(
-                    {"dataset": ds, "method": "caution", "lambda": lam, "final_acc": rc.final_acc}
-                )
-                for k in osr_keys:
-                    sc_o = compute_selection_scores(
-                        rewards, u_mats[k], reward_cal, osr_cals[k], mode="additive", lam=lam
-                    )
-                    ro, _ = evaluate_with_draws(f"osr_add__{k}", sc_o, correct, final_n, final_idx)
-                    ds_sweep.append(
-                        {"dataset": ds, "method": f"osr_add__{k}", "lambda": lam, "final_acc": ro.final_acc}
-                    )
-            sweep_rows.extend(ds_sweep)
-            plot_lambda_sweep(
-                pd.DataFrame(ds_sweep),
-                f"Exp 1 λ-Sensitivity (Post-hoc, NOT for tuning): {ds} (N={n_grid[-1]}, n={len(ids):,})",
-                fig_dir / f"lambda_sensitivity_{ds}.png",
-                default_lam_osr=lam_osr,
-                top_k_osr=top_k_plot,
-            )
-
     atomic_write_json(res_dir / "scaling_curves.json", all_curves)
+    atomic_write_json(res_dir / "dev_selected_lambdas.json", selected_lams)
     pd.DataFrame(summary_rows).to_csv(res_dir / "scaling_summary.csv", index=False)
     pd.DataFrame(paired_rows).to_csv(res_dir / "paired_tests.csv", index=False)
-    if sweep_rows:
-        pd.DataFrame(sweep_rows).to_csv(res_dir / "lambda_sweep_sensitivity.csv", index=False)
-    print(f"[05] Done. Results and figures saved to {res_dir}")
+    if dev_sweep_rows:
+        pd.DataFrame(dev_sweep_rows).to_csv(res_dir / "dev_lambda_sweep.csv", index=False)
+    print(f"[05] Done. Dev-tuned lambdas, held-out test curves, and figures saved to {res_dir}")
 
 
 if __name__ == "__main__":

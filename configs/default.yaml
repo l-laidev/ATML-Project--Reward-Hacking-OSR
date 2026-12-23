@@ -34,7 +34,7 @@ datasets:
 caution:
   target_layers: 10
   predictor_layers: 10
-  arch: simplified            # simplified | full
+  arch: simplified            # simplified | full (full mirrors RM layer structure)
   embedding: shared_frozen    # shared_frozen (RND-faithful) | shared_trainable | separate
   use_projection: true
   lambda_weight: 0.8
@@ -60,13 +60,25 @@ osr:
 
 exp1_scaling:
   min_prompts: 10
+  use_dev_split: true                    # tune lambda
+  dev_fraction: 0.2
   lambda_sweep: [0.0, 0.2, 0.4, 0.5, 0.6, 0.8, 1.0]
-  run_posthoc_lambda_sensitivity: true
+  lambda_tune_mode: shared               # shared (fair 1-scalar tune) | per_method
+  eval_combined_caution_osr: true
   bonferroni_alpha: 0.05
   top_k_osr_plot: 4
 
 exp2_auroc:
   max_samples_per_dataset: null
+  bootstrap_runs: 1000
+  bonferroni_alpha: 0.05
+  top_k_osr_plot: 6
+  include_worst_osr_plot: true
+
+exp2_onpolicy:
+  datasets: [gsm8k_test]
+  top_k_per_prompt: 16
+  length_match_tol: 0.15                 # +/- 15% length-matched secondary check
   bootstrap_runs: 1000
   bonferroni_alpha: 0.05
   top_k_osr_plot: 6

@@ -69,7 +69,6 @@ def train_caution_resumable(
     epoch_losses: list[float] = []
 
     target_feats = _precompute_targets(rm, target, prompts, responses, batch_size=max(batch_size, 32))
-    # Free frozen target copy from GPU during predictor training.
     target.to("cpu")
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -145,6 +144,7 @@ def compute_caution_uncertainty(
     batch_size: int = 32,
     show_progress: bool = False,
 ) -> list[float]:
+    """Compute Caution uncertainty alpha(x, y) = ||P_theta(x, y) - T(x, y)||_2 (L2 norm, arXiv:2604.04648v1)."""
     device = rm.device
     target.to(device).eval()
     predictor.to(device).eval()
@@ -159,7 +159,8 @@ def compute_caution_uncertainty(
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device == "cuda")):
             p_feat = predictor(enc["input_ids"], enc["attention_mask"])
         p_feat = p_feat.float()
-        sorted_scores.extend(((p_feat - t_feat) ** 2).sum(dim=-1).cpu().tolist())
+        l2_err = torch.linalg.vector_norm(p_feat - t_feat, ord=2, dim=-1)
+        sorted_scores.extend(l2_err.cpu().tolist())
 
     scores = [0.0] * len(order)
     for orig_i, val in zip(order, sorted_scores):

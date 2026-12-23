@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 import torch
 import torch.nn as nn
 
 from caution_osr.osr.metrics import compute_unknownness_v
+
+logger = logging.getLogger(__name__)
 
 
 def _get_final_norm(model: nn.Module) -> nn.Module:
@@ -12,6 +16,10 @@ def _get_final_norm(model: nn.Module) -> nn.Module:
         return model.model.norm
     if hasattr(model, "transformer") and hasattr(model.transformer, "ln_f"):
         return model.transformer.ln_f
+    logger.warning(
+        "Could not locate final RMSNorm/LayerNorm on %s; falling back to nn.Identity() for logit lens.",
+        type(model).__name__,
+    )
     return nn.Identity()
 
 
