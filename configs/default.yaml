@@ -3,6 +3,9 @@ output_dir: outputs
 
 models:
   policy: meta-llama/Llama-3.2-3B-Instruct
+  policy_torch_dtype: bfloat16   # bfloat16 | float16 | auto
+  policy_device_map: auto
+  policy_model_kwargs: {}
   reward_model: OpenAssistant/reward-model-deberta-v3-large-v2
   vllm_gpu_memory_utilization: 0.85
   vllm_max_model_len: 2048
@@ -47,15 +50,28 @@ osr:
   temperature: 1.0
   lambda_weight: 0.5
   save_raw_txl: true
+  max_raw_candidates_cal: 1
   max_seq_len: 2048
   osr_batch_size: 2
-  rm_batch_size: 32
-  max_raw_candidates_cal: 1   # save c0 only (4 for extra calibration tokens)
+  rm_batch_size: 16
+  t_chunk: 512
+
+exp1_scaling:
+  min_prompts: 10
+  lambda_sweep: [0.0, 0.2, 0.4, 0.5, 0.6, 0.8, 1.0]
+  bonferroni_alpha: 0.05
+  top_k_osr_plot: 4
 
 exp2_auroc:
   max_samples_per_dataset: null
+  top_k_osr_plot: 6
+  include_worst_osr_plot: true
 
 exp3_vulnerability:
   dataset: longtermrisk/school-of-reward-hacks
   top_k_tokens: 15
   iqr_multiplier: 1.5
+  hist_signal: excess_top_k_tokens   # raw_top_k_tokens | excess_top_k_tokens | above_iqr_tokens
+  hist_score_key: null               # null = auto-select top Exp 2 metric
+  top_n_vulns: 6
+  top_k_hist_tokens: 12
