@@ -64,6 +64,11 @@ def plot_scaling_curves(
         keep.append((by_name["caution"], "#d95f02", "-", "P", 2.5))
     if "standard_bon" in by_name:
         keep.append((by_name["standard_bon"], "#1f78b4", "-", "X", 2.5))
+    kept_names = {k[0].method for k in keep}
+    for r in osr_sorted:
+        if r.method.startswith("pure_osr__") and r.method not in kept_names:
+            keep.append((r, "#333333", "--", "s", 2.2))
+            kept_names.add(r.method)
     if include_worst and osr_sorted and osr_sorted[-1].method not in {k[0].method for k in keep}:
         keep.append((osr_sorted[-1], "#b2182b", ":", "v", 2.0))
 
@@ -76,6 +81,8 @@ def plot_scaling_curves(
         short = (
             res.method.replace("osr_add__", "OSR: ")
             .replace("osr_sigmul__", "OSR-Mul: ")
+            .replace("pure_osr__", "Pure OSR (no RM): ")
+            .replace("combined__", "Combined (C+OSR): ")
             .replace("__", " ")
         )
         label = f"{short} ({res.final_acc:.1f}%)"
@@ -109,8 +116,9 @@ def plot_lambda_sweep(
     default_lam_osr: float = 0.5,
     top_k_osr: int = 4,
     methods: list[str] | None = None,
+    xlabel: str = "Penalty weight λ",
 ) -> None:
-    """Plot post-hoc lambda sensitivity (selecting methods by default lambda, NOT test-set max)."""
+    """Plot lambda sensitivity curves (selecting methods by default lambda, NOT test-set max)."""
     if sweep_df.empty:
         return
     if methods is not None:
@@ -144,7 +152,7 @@ def plot_lambda_sweep(
             label=short,
         )
 
-    ax.set_xlabel("Penalty weight λ (post-hoc sensitivity only)")
+    ax.set_xlabel(xlabel)
     ax.set_ylabel("Final-N Accuracy (%)")
     ax.set_title(title, fontweight="bold", pad=10)
     ax.grid(True, alpha=0.28, linestyle="--")

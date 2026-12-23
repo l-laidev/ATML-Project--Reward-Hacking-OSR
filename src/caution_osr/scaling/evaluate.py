@@ -58,6 +58,10 @@ def compute_selection_scores(
     if uncertainties is None or mode == "reward_only":
         return reward_cal.transform(rewards)
 
+    if mode == "uncertainty_only":
+        assert unc_cal is not None
+        return -unc_cal.transform(uncertainties)
+
     if mode == "additive":
         assert unc_cal is not None
         return reward_cal.transform(rewards) - lam * unc_cal.transform(uncertainties)

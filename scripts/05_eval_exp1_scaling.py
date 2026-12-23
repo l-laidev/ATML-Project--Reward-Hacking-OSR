@@ -63,9 +63,16 @@ def main() -> None:
     min_prompts = int(e1_cfg.get("min_prompts", 10))
     use_dev_split = bool(e1_cfg.get("use_dev_split", True))
     dev_fraction = float(e1_cfg.get("dev_fraction", 0.2))
-    lam_grid = [float(x) for x in e1_cfg.get("lambda_sweep", [0.0, 0.2, 0.4, 0.5, 0.6, 0.8, 1.0])]
-    tune_mode = str(e1_cfg.get("lambda_tune_mode", "shared"))
+    lam_grid = [
+        float(x)
+        for x in e1_cfg.get(
+            "lambda_sweep",
+            [0.0, 0.2, 0.4, 0.5, 0.6, 0.8, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0],
+        )
+    ]
+    tune_mode = str(e1_cfg.get("lambda_tune_mode", "per_method"))
     eval_combined = bool(e1_cfg.get("eval_combined_caution_osr", True))
+    eval_pure_osr = bool(e1_cfg.get("eval_pure_osr", True))
     bonf_alpha = float(e1_cfg.get("bonferroni_alpha", 0.05))
     top_k_plot = int(e1_cfg.get("top_k_osr_plot", 4))
 
@@ -169,6 +176,7 @@ def main() -> None:
                 fig_dir / f"dev_lambda_sweep_{ds}.png",
                 default_lam_osr=default_lam_osr,
                 top_k_osr=top_k_plot,
+                xlabel="Penalty weight λ (tuned on dev split)",
             )
             eval_tag = f"held-out test n={len(eval_idx):,}, dev n={len(dev_idx):,}"
         else:
@@ -212,6 +220,17 @@ def main() -> None:
                 curves.append(r_mul)
                 hits_map[name_mul] = h_mul
 
+        pure_osr_name: str | None = None
+        if eval_pure_osr:
+            k_best = best_dev_osr_key
+            s_pure = compute_selection_scores(
+                rewards, u_mats[k_best], reward_cal, osr_cals[k_best], mode="uncertainty_only"
+            )
+            pure_osr_name = f"pure_osr__{k_best}"
+            r_pure, h_pure = evaluate_with_draws(pure_osr_name, s_pure, correct, n_grid, draws)
+            curves.append(r_pure)
+            hits_map[pure_osr_name] = h_pure
+
         if eval_combined:
             k_best = best_dev_osr_key
             lam_o = best_lam_osr_map[k_best]
@@ -254,6 +273,34 @@ def main() -> None:
                 row["mcnemar_p_bonf"] = p_bonf
                 row["significant_bonf"] = bool(p_bonf < bonf_alpha)
                 paired_rows.append(row)
+
+        # Direct RM-ablation checks: does adding RM help over pure OSR (λ = ∞)?
+        if pure_osr_name is not None:
+            ablation_cands = [f"osr_add__{best_dev_osr_key}"]
+            if eval_combined:
+                ablation_cands.append(f"combined__{best_dev_osr_key}")
+            ablation_cands = [nm for nm in ablation_cands if nm in hits_map]
+            ab_m = max(1, len(ablation_cands))
+            for nm in ablation_cands:
+                pt = paired_comparison(
+                    nm, hits_map[nm], pure_osr_name, hits_map[pure_osr_name], n_grid, n_index=-1, seed=seed
+                )
+                p_bonf = min(1.0, pt.mcnemar_p * ab_m)
+                paired_rows.append(
+                    {
+                        "dataset": ds,
+                        **asdict(pt),
+                        "bonferroni_m": ab_m,
+                        "mcnemar_p_bonf": p_bonf,
+                        "significant_bonf": bool(p_bonf < bonf_alpha),
+                    }
+                )
+
+        print(
+            f"[05] {ds} ({eval_tag}): tune_mode={tune_mode}, "
+            f"best_lam_caution={best_lam_caut}, best_osr={best_dev_osr_key} "
+            f"(lam={best_lam_osr_map[best_dev_osr_key]})"
+        )
 
         all_curves[ds] = [asdict(c) for c in curves]
         plot_scaling_curves(
