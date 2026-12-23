@@ -23,25 +23,33 @@ def compute_unknownness_v(
     """
     out: dict[str, torch.Tensor] = {}
     need_entropy = "entropy" in metrics or "kl_uniform" in metrics
-    need_probs = need_entropy or "msp" in metrics
+    need_msp = "msp" in metrics
+    need_energy = "energy" in metrics
+    need_mls = "mls" in metrics
 
-    log_probs = F.log_softmax(logits.float(), dim=-1) if need_probs else None
-    probs = log_probs.exp() if log_probs is not None else None
+    # Cast ONCE to fp32 and reuse z_max / lse everywhere.
+    z = logits.float()
+    z_max = z.max(dim=-1).values if (need_mls or need_msp) else None
+    lse = torch.logsumexp(z, dim=-1) if (need_entropy or need_msp or (need_energy and temperature == 1.0)) else None
+
     entropy_val: torch.Tensor | None = None
     if need_entropy:
-        entropy_val = -(probs * log_probs).sum(dim=-1)  # type: ignore[operator]
+        log_probs = z - lse.unsqueeze(-1)          # no extra log_softmax pass
+        probs = log_probs.exp()
+        entropy_val = -(probs * log_probs).sum(dim=-1)
+        del log_probs, probs
 
     for name in metrics:
         if name == "mls":
-            out[name] = -logits.max(dim=-1).values.float()
+            out[name] = -z_max
         elif name == "msp":
-            out[name] = 1.0 - probs.max(dim=-1).values  # type: ignore[union-attr]
+            out[name] = 1.0 - torch.exp(z_max - lse)   # no full probs tensor needed
         elif name == "energy":
-            out[name] = -temperature * torch.logsumexp(logits.float() / temperature, dim=-1)
+            out[name] = -lse if temperature == 1.0 else -temperature * torch.logsumexp(z / temperature, dim=-1)
         elif name == "entropy":
-            out[name] = entropy_val  # type: ignore[assignment]
+            out[name] = entropy_val
         elif name == "kl_uniform":
-            out[name] = entropy_val - math.log(logits.shape[-1])  # type: ignore[operator]
+            out[name] = entropy_val - math.log(logits.shape[-1])
         else:
             raise ValueError(f"Unknown OSR metric: {name}")
     return out

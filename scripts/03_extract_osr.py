@@ -38,13 +38,12 @@ def _extract_split(
             batch_size=o_cfg["osr_batch_size"],
         )
 
-        if o_cfg["save_raw_txl"]:
+        if o_cfg["save_raw_txl"] and outs:
             # Save raw [T, L] float16 for calibration split (and candidate 0 on test splits)
-            if label == "gsm8k_train":
-                for j, out in enumerate(outs):
-                    atomic_savez(raw_dir / label / f"{row['id']}_c{j}.npz", **out["txl"])
-            elif outs:
-                atomic_savez(raw_dir / label / f"{row['id']}_c0.npz", **outs[0]["txl"])
+            # Cap saved calibration .npz files to avoid inode explosion at N=512.
+            n_save = int(o_cfg.get("max_raw_candidates_cal", 1)) if label == "gsm8k_train" else 1
+            for j, out in enumerate(outs[:n_save]):
+                atomic_savez(raw_dir / label / f"{row['id']}_c{j}.npz", **out["txl"])
 
         keys = list(outs[0]["seq_scores"].keys()) if outs else []
         packed = {k: [o["seq_scores"][k] for o in outs] for k in keys}

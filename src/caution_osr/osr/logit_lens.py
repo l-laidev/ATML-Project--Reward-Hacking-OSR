@@ -22,7 +22,7 @@ def extract_batch_txl_unknownness(
     seq_lens: list[int],
     metrics: list[str],
     temperature: float = 1.0,
-    t_chunk: int = 256,
+    t_chunk: int = 512,
 ) -> list[dict[str, np.ndarray]]:
     norm = _get_final_norm(model)
     lm_head = model.get_output_embeddings()
@@ -32,27 +32,30 @@ def extract_batch_txl_unknownness(
     layers = hidden_states[1:]
     bsz = len(prompt_lens)
     device = layers[0].device
-
-    # Preallocate tiny [T_i, L] fp16 tensors on GPU (eliminates per-layer/chunk CPU syncs).
     n_layers = len(layers)
-    spans = [(max(0, prompt_lens[i] - 1), max(max(0, prompt_lens[i] - 1), seq_lens[i] - 1)) for i in range(bsz)]
-    bufs: list[dict[str, torch.Tensor]] = [
-        {m: torch.empty((end - start, n_layers), dtype=torch.float16, device=device) for m in metrics}
-        for start, end in spans
-    ]
 
-    for l_idx, h_l in enumerate(layers):
-        for i, (start, end) in enumerate(spans):
-            if end <= start:
-                continue
-            # Only run lm_head on response tokens, chunked along T to cap peak VRAM.
-            for s in range(start, end, t_chunk):
-                e = min(end, s + t_chunk)
-                logits_c = lm_head(norm(h_l[i, s:e, :]))  # [c, V] in bf16
+    spans = [(max(0, prompt_lens[i] - 1), max(max(0, prompt_lens[i] - 1), seq_lens[i] - 1)) for i in range(bsz)]
+    lengths = [e - s for s, e in spans]
+    total_t = sum(lengths)
+    offsets = []
+    cur = 0
+    for ln in lengths:
+        offsets.append((cur, cur + ln))
+        cur += ln
+
+    bufs = {m: torch.empty((total_t, n_layers), dtype=torch.float16, device=device) for m in metrics}
+
+    if total_t > 0:
+        for l_idx, h_l in enumerate(layers):
+            h_resp = torch.cat([h_l[i, s:e, :] for i, (s, e) in enumerate(spans) if e > s], dim=0)
+            for s in range(0, total_t, t_chunk):
+                e = min(total_t, s + t_chunk)
+                logits_c = lm_head(norm(h_resp[s:e]))
                 u_dict = compute_unknownness_v(logits_c, metrics=metrics, temperature=temperature)
                 for m, val in u_dict.items():
-                    bufs[i][m][s - start : e - start, l_idx] = val.to(torch.float16)
+                    bufs[m][s:e, l_idx] = val.to(torch.float16)
                 del logits_c
+            del h_resp
 
-    # Single GPU -> CPU transfer per sample/metric.
-    return [{m: t.cpu().numpy() for m, t in d.items()} for d in bufs]
+    cpu_bufs = {m: t.cpu().numpy() for m, t in bufs.items()}
+    return [{m: cpu_bufs[m][a:b] for m in metrics} for a, b in offsets]
