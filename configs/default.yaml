@@ -52,7 +52,7 @@ caution:
 
 osr:
   metrics: [mls, msp, energy, entropy]
-  layer_aggs: [last_layer, discounted_sum, discounted_diff]
+  layer_aggs: [last_layer, discounted_sum, discounted_diff, max_diff]
   token_aggs: [mean, max]
   gamma: 0.9
   temperature: 1.0

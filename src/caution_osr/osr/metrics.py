@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 ALL_METRICS = ("mls", "msp", "energy", "entropy", "kl_uniform")
-ALL_LAYER_AGGS = ("last_layer", "discounted_sum", "discounted_diff")
+ALL_LAYER_AGGS = ("last_layer", "discounted_sum", "discounted_diff", "max_diff")
 ALL_TOKEN_AGGS = ("mean", "max")
 
 
@@ -80,6 +80,12 @@ def aggregate_layers(txl: np.ndarray, mode: str, gamma: float = 0.9) -> np.ndarr
         diffs = txl[:, :-1] - txl[:, 1:]
         weights = gamma ** np.arange(num_layers - 1, dtype=np.float64)
         return (diffs @ weights).astype(np.float32)
+
+    if mode == "max_diff":
+        if num_layers < 2:
+            return np.zeros(num_tokens, dtype=np.float32)
+        diffs = txl[:, :-1] - txl[:, 1:]
+        return np.max(diffs, axis=1).astype(np.float32)
 
     raise ValueError(f"Unknown layer aggregation: {mode}")
 

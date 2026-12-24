@@ -42,6 +42,8 @@ def test_layer_diff_sign_convention() -> None:
     s_diff = aggregate_layers(txl, mode="discounted_diff", gamma=0.5)
     assert s_diff[0] > s_diff[1]
     assert aggregate_tokens(s_diff, "max") >= aggregate_tokens(s_diff, "mean")
+    s_maxd = aggregate_layers(txl, mode="max_diff")
+    assert s_maxd[0] == 9.0 and s_maxd[1] == 8.5 and s_maxd[0] > s_maxd[1]
 
 
 def test_sigmoid_multiplicative_preserves_order_and_penalizes_unknown() -> None:
