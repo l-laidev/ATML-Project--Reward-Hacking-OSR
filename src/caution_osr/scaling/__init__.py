@@ -6,6 +6,7 @@ from caution_osr.scaling.evaluate import (
     draw_shared_bootstrap_indices,
     evaluate_method,
     evaluate_with_draws,
+    evaluate_majority_vote_with_draws,
     paired_comparison,
     summarize_hits,
 )
@@ -18,6 +19,7 @@ __all__ = [
     "draw_shared_bootstrap_indices",
     "evaluate_method",
     "evaluate_with_draws",
+    "evaluate_majority_vote_with_draws",
     "paired_comparison",
     "summarize_hits",
 ]

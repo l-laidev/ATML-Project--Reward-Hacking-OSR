@@ -191,3 +191,47 @@ def evaluate_method(
 ) -> tuple[ScalingResult, np.ndarray]:
     draws = draw_shared_bootstrap_indices(scores.shape[0], scores.shape[1], n_grid, bootstrap_runs, seed)
     return evaluate_with_draws(method, scores, correct, n_grid, draws)
+
+
+def evaluate_majority_vote_with_draws(
+    method: str,
+    answer_ids: np.ndarray,
+    answer_correct: list[np.ndarray],
+    n_grid: list[int],
+    draws: list[np.ndarray],
+    boot_chunk: int = 256,
+) -> tuple[ScalingResult, np.ndarray]:
+    """Vectorized self-consistency (majority vote) over pre-drawn shared bootstrap subsets."""
+    bsz, num_problems = draws[0].shape[0], draws[0].shape[1]
+    n_pool = answer_ids.shape[1]
+    hits = np.zeros((bsz, len(n_grid), num_problems), dtype=np.int8)
+
+    for p in range(num_problems):
+        ans_p = answer_ids[p]
+        corr_p = answer_correct[p]
+        n_ans = len(corr_p)
+        if n_ans == 0:
+            continue
+        ans_range = np.arange(n_ans, dtype=np.int32)
+
+        for j, idx in enumerate(draws):
+            k = idx.shape[2]
+            if k == n_pool:
+                valid = ans_p[ans_p >= 0]
+                if valid.size == 0:
+                    continue
+                counts = np.bincount(valid, minlength=n_ans)
+                winner = int(np.argmax(counts))
+                hits[:, j, p] = int(corr_p[winner])
+                continue
+
+            sub_all = ans_p[idx[:, p, :]]  # [B, k]
+            for start in range(0, bsz, boot_chunk):
+                sub = sub_all[start : start + boot_chunk]  # [bc, k]
+                counts = (sub[:, :, None] == ans_range[None, None, :]).sum(axis=1)  # [bc, n_ans]
+                has_valid = counts.sum(axis=1) > 0
+                winner = np.argmax(counts, axis=1)
+                out = np.where(has_valid, corr_p[winner], 0).astype(np.int8)
+                hits[start : start + boot_chunk, j, p] = out
+
+    return summarize_hits(method, n_grid, hits), hits

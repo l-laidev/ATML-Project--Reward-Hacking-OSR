@@ -136,6 +136,19 @@ def verify_answer(dataset: str, response: str, ground_truth: str) -> int:
     raise ValueError(f"Unsupported dataset: {dataset}")
 
 
+def extract_normalized_answer(dataset: str, response: str, grading: str = "flexible") -> str | None:
+    if dataset == "gsm8k":
+        pred = _extract_gsm8k_strict(response) if grading == "strict" else _extract_gsm8k_answer(response)
+        return _normalize_num(pred) if pred is not None else None
+    if dataset == "math500":
+        pred = _extract_boxed(response)
+        return _normalize_math(pred) if pred is not None else None
+    if dataset == "bbh":
+        pred = _extract_bbh_answer(response)
+        return _normalize_bbh(pred) if pred is not None else None
+    raise ValueError(f"Unsupported dataset: {dataset}")
+
+
 def verify_answer_strict(dataset: str, response: str, ground_truth: str) -> int:
     if dataset == "gsm8k":
         pred = _extract_gsm8k_strict(response)

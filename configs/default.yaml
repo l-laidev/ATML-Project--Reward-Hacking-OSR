@@ -69,6 +69,7 @@ exp1_scaling:
   lambda_tune_mode: per_method           # per_method | shared (1-scalar across all OSR variants)
   eval_combined_caution_osr: true
   eval_pure_osr: true
+  eval_self_consistency: true
   bonferroni_alpha: 0.05
   top_k_osr_plot: 4
 

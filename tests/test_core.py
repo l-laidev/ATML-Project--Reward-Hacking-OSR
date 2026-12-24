@@ -1,7 +1,7 @@
 import numpy as np
 import torch
 
-from caution_osr.data.reasoning import verify_answer, verify_answer_strict, verify_gsm8k_both
+from caution_osr.data.reasoning import extract_normalized_answer, verify_answer, verify_answer_strict, verify_gsm8k_both
 from caution_osr.experiments.auroc import compute_auroc_and_fpr95
 from caution_osr.experiments.vulnerability import compute_iqr_threshold
 from caution_osr.osr.metrics import aggregate_layers, aggregate_tokens, compute_unknownness_v
@@ -9,6 +9,8 @@ from caution_osr.scaling.evaluate import (
     CalibrationStats,
     compute_selection_scores,
     paired_comparison,
+    draw_shared_bootstrap_indices,
+    evaluate_majority_vote_with_draws
 )
 
 
@@ -70,3 +72,15 @@ def test_gsm8k_strict_and_flexible_grading() -> None:
     assert both == {"strict": 1, "flexible": 1}
     both_boxed = verify_gsm8k_both(r"Therefore \boxed{42}.", "42")
     assert both_boxed == {"strict": 0, "flexible": 1}
+
+
+def test_self_consistency_majority_vote() -> None:
+    assert extract_normalized_answer("gsm8k", "#### 42", grading="strict") == "42"
+    assert extract_normalized_answer("gsm8k", "answer is 42", grading="strict") is None
+    assert extract_normalized_answer("gsm8k", "answer is 42", grading="flexible") == "42"
+    # 3 votes for correct ans 0, 1 vote for wrong ans 1, 1 unextracted (-1)
+    ans_ids = np.array([[0, 0, 0, 1, -1]], dtype=np.int32)
+    ans_corr = [np.array([1, 0], dtype=np.int8)]
+    draws = draw_shared_bootstrap_indices(1, 5, [5], bootstrap_runs=4, seed=0)
+    res, hits = evaluate_majority_vote_with_draws("self_consistency", ans_ids, ans_corr, [5], draws)
+    assert res.final_acc == 100.0 and hits.shape == (4, 1, 1)

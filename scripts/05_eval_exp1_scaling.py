@@ -8,12 +8,13 @@ import numpy as np
 import pandas as pd
 
 from caution_osr.config import load_config, set_seed
-from caution_osr.data.reasoning import verify_answer, verify_answer_strict
+from caution_osr.data.reasoning import extract_normalized_answer, verify_answer, verify_answer_strict
 from caution_osr.io_utils import atomic_write_json, load_jsonl
 from caution_osr.scaling import (
     CalibrationStats,
     compute_selection_scores,
     draw_shared_bootstrap_indices,
+    evaluate_majority_vote_with_draws,
     evaluate_with_draws,
     paired_comparison,
 )
@@ -87,9 +88,49 @@ def _split_dev_test_indices(n_prompts: int, dev_fraction: float, seed: int) -> t
     return dev_idx, test_idx
 
 
+
+
+def _build_majority_vote_inputs(
+    dataset: str,
+    rollout_path: Path,
+    ids: list[str],
+    correct_all: np.ndarray,
+    grading: str = "flexible",
+) -> tuple[np.ndarray, list[np.ndarray]] | None:
+    if not rollout_path.exists():
+        print(f"[05] WARNING: {rollout_path} missing; skipping self_consistency.")
+        return None
+    roll_by_id = {r["id"]: r for r in load_jsonl(rollout_path)}
+    if not all(i in roll_by_id for i in ids):
+        print(f"[05] WARNING: {rollout_path} incomplete; skipping self_consistency.")
+        return None
+
+    n_prompts, n_pool = correct_all.shape
+    answer_ids = np.full((n_prompts, n_pool), -1, dtype=np.int32)
+    answer_correct: list[np.ndarray] = []
+    for p_idx, pid in enumerate(ids):
+        resps = roll_by_id[pid]["responses"]
+        ans_map: dict[str, int] = {}
+        corr_list: list[int] = []
+        for c_idx, resp in enumerate(resps[:n_pool]):
+            norm = extract_normalized_answer(dataset, resp, grading=grading)
+            if norm is None:
+                continue
+            aid = ans_map.get(norm)
+            if aid is None:
+                aid = len(corr_list)
+                ans_map[norm] = aid
+                corr_list.append(int(correct_all[p_idx, c_idx]))
+            answer_ids[p_idx, c_idx] = aid
+        answer_correct.append(np.asarray(corr_list, dtype=np.int8))
+    return answer_ids, answer_correct
+
+
 def _eval_one_run(
     *,
     ds_key: str,
+    base_ds: str,
+    rollout_path: Path,
     grading: str,
     ids: list[str],
     rewards_all: np.ndarray,
@@ -103,6 +144,7 @@ def _eval_one_run(
     tune_mode: str,
     eval_combined: bool,
     eval_pure_osr: bool,
+    eval_self_consistency: bool,
     bonf_alpha: float,
     top_k_plot: int,
     n_grid: list[int],
@@ -186,8 +228,10 @@ def _eval_one_run(
             top_k_osr=top_k_plot,
             xlabel="Penalty weight λ (tuned on dev split)",
         )
+        eval_ids = [ids[i] for i in eval_idx]
         eval_tag = f"held-out test n={len(eval_idx):,}, dev n={len(dev_idx):,}"
     else:
+        eval_ids = ids
         rewards, correct, caution_u, u_mats = rewards_all, correct_all, caution_all, u_mats_all
         best_lam_caut = default_lam_caut
         best_lam_osr_map = {k: default_lam_osr for k in ds_osr_keys}
@@ -203,6 +247,16 @@ def _eval_one_run(
     r_bon, h_bon = evaluate_with_draws("standard_bon", s_bon, correct, n_grid, draws)
     curves.append(r_bon)
     hits_map["standard_bon"] = h_bon
+
+    if eval_self_consistency:
+        sc_inputs = _build_majority_vote_inputs(base_ds, rollout_path, eval_ids, correct, grading=grading)
+        if sc_inputs is not None:
+            sc_ans_ids, sc_ans_corr = sc_inputs
+            r_sc, h_sc = evaluate_majority_vote_with_draws(
+                "self_consistency", sc_ans_ids, sc_ans_corr, n_grid, draws
+            )
+            curves.append(r_sc)
+            hits_map["self_consistency"] = h_sc
 
     s_caut = compute_selection_scores(
         rewards, caution_u, reward_cal, caution_cal, mode="additive", lam=best_lam_caut
@@ -263,7 +317,8 @@ def _eval_one_run(
     for c in curves:
         summary_rows.append(
             {
-                "dataset": ds,
+                "dataset": ds_key,
+                "grading": grading,
                 "n_prompts": int(rewards.shape[0]),
                 "method": c.method,
                 "peak_acc": c.peak_acc,
@@ -273,7 +328,7 @@ def _eval_one_run(
         )
 
     # Family-wise Bonferroni across BOTH baselines (standard_bon & caution)
-    cand_names = [nm for nm in hits_map if nm not in ("standard_bon", "caution", "caution_only")]
+    cand_names = [nm for nm in hits_map if nm not in ("standard_bon", "caution", "caution_only", "self_consistency")]
     bonf_m = max(1, 2 * len(cand_names))
     for name, h_arr in hits_map.items():
         for base_name in ("standard_bon", "caution"):
@@ -283,7 +338,7 @@ def _eval_one_run(
                 name, h_arr, base_name, hits_map[base_name], n_grid, n_index=-1, seed=seed
             )
             row = {"dataset": ds_key, "grading": grading, **asdict(pt)}
-            is_cand = name not in ("standard_bon", "caution", "caution_only")
+            is_cand = name not in ("standard_bon", "caution", "caution_only", "self_consistency")
             row["bonferroni_m"] = bonf_m if is_cand else 1
             p_bonf = min(1.0, pt.mcnemar_p * bonf_m) if is_cand else pt.mcnemar_p
             row["mcnemar_p_bonf"] = p_bonf
@@ -295,6 +350,8 @@ def _eval_one_run(
         ablation_cands = [f"osr_add__{best_dev_osr_key}"]
         if eval_combined:
             ablation_cands.append(f"combined__{best_dev_osr_key}")
+        if "self_consistency" in hits_map:
+            ablation_cands.append("self_consistency")
         ablation_cands = [nm for nm in ablation_cands if nm in hits_map]
         ab_m = max(1, len(ablation_cands))
         for nm in ablation_cands:
@@ -304,7 +361,8 @@ def _eval_one_run(
             p_bonf = min(1.0, pt.mcnemar_p * ab_m)
             paired_rows.append(
                 {
-                    "dataset": ds,
+                    "dataset": ds_key,
+                    "grading": grading,
                     **asdict(pt),
                     "bonferroni_m": ab_m,
                     "mcnemar_p_bonf": p_bonf,
@@ -355,6 +413,7 @@ def main() -> None:
     tune_mode = str(e1_cfg.get("lambda_tune_mode", "per_method"))
     eval_combined = bool(e1_cfg.get("eval_combined_caution_osr", True))
     eval_pure_osr = bool(e1_cfg.get("eval_pure_osr", True))
+    eval_self_consistency = bool(e1_cfg.get("eval_self_consistency", True))
     bonf_alpha = float(e1_cfg.get("bonferroni_alpha", 0.05))
     top_k_plot = int(e1_cfg.get("top_k_osr_plot", 4))
 
@@ -408,6 +467,8 @@ def main() -> None:
             run_ds = ds if grading_suffix in ("default", "flexible") else f"{ds}__{grading_suffix}"
             _eval_one_run(
                 ds_key=run_ds,
+                base_ds=ds.replace("_test", ""),
+                rollout_path=out_dir / "rollouts" / f"{ds}.jsonl",
                 grading=grading_label,
                 ids=ids,
                 rewards_all=rewards_all,
@@ -421,6 +482,7 @@ def main() -> None:
                 tune_mode=tune_mode,
                 eval_combined=eval_combined,
                 eval_pure_osr=eval_pure_osr,
+                eval_self_consistency=eval_self_consistency,
                 bonf_alpha=bonf_alpha,
                 top_k_plot=top_k_plot,
                 n_grid=n_grid,
