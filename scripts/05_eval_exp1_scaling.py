@@ -132,7 +132,7 @@ def _build_majority_vote_inputs(
 def _tune_lambdas_on_external_dev(
     dev_rewards: np.ndarray,
     dev_correct: np.ndarray,
-    dev_caution: np.ndarray,
+    dev_caution: np.ndarray | None,
     dev_u_mats: dict[str, np.ndarray],
     ds_osr_keys: list[str],
     lam_grid: list[float],
@@ -141,7 +141,7 @@ def _tune_lambdas_on_external_dev(
     boots: int,
     seed: int,
     reward_cal: CalibrationStats,
-    caution_cal: CalibrationStats,
+    caution_cal: CalibrationStats | None,
     osr_cals: dict[str, CalibrationStats],
     ds_key: str,
     grading: str,
@@ -153,17 +153,18 @@ def _tune_lambdas_on_external_dev(
     caut_scores: dict[float, float] = {}
     osr_scores: dict[str, dict[float, float]] = {k: {} for k in ds_osr_keys}
     for lam in tqdm(lam_grid, desc=f"External dev λ-sweep [{ds_key}]", unit="λ", leave=False):
-        sc_c = compute_selection_scores(dev_rewards, dev_caution, reward_cal, caution_cal, mode="additive", lam=lam)
-        rc, _ = evaluate_with_draws("caution", sc_c, dev_correct, [n_grid[-1]], dev_draws)
-        caut_scores[lam] = rc.final_acc
-        ds_dev_sweep.append({"dataset": ds_key, "grading": grading, "method": "caution", "lambda": lam, "dev_final_acc": rc.final_acc})
+        if dev_caution is not None and caution_cal is not None:
+            sc_c = compute_selection_scores(dev_rewards, dev_caution, reward_cal, caution_cal, mode="additive", lam=lam)
+            rc, _ = evaluate_with_draws("caution", sc_c, dev_correct, [n_grid[-1]], dev_draws)
+            caut_scores[lam] = rc.final_acc
+            ds_dev_sweep.append({"dataset": ds_key, "grading": grading, "method": "caution", "lambda": lam, "dev_final_acc": rc.final_acc})
         for k in ds_osr_keys:
             sc_o = compute_selection_scores(dev_rewards, dev_u_mats[k], reward_cal, osr_cals[k], mode="additive", lam=lam)
             ro, _ = evaluate_with_draws(f"osr_add__{k}", sc_o, dev_correct, [n_grid[-1]], dev_draws)
             osr_scores[k][lam] = ro.final_acc
             ds_dev_sweep.append({"dataset": ds_key, "grading": grading, "method": f"osr_add__{k}", "lambda": lam, "dev_final_acc": ro.final_acc})
 
-    best_lam_caut = max(caut_scores, key=caut_scores.get)  # type: ignore[arg-type]
+    best_lam_caut = max(caut_scores, key=caut_scores.get) if caut_scores else 0.0  # type: ignore[arg-type]
     if tune_mode == "per_method":
         best_lam_osr_map = {k: max(osr_scores[k], key=osr_scores[k].get) for k in ds_osr_keys}  # type: ignore[arg-type]
         shared_osr_lam = float(np.median(list(best_lam_osr_map.values())))
@@ -184,7 +185,7 @@ def _eval_one_run(
     ids: list[str],
     rewards_all: np.ndarray,
     correct_all: np.ndarray,
-    caution_all: np.ndarray,
+    caution_all: np.ndarray | None,
     u_mats_all: dict[str, np.ndarray],
     ds_osr_keys: list[str],
     use_dev_split: bool,
@@ -202,7 +203,7 @@ def _eval_one_run(
     default_lam_osr: float,
     default_lam_caut: float,
     reward_cal: CalibrationStats,
-    caution_cal: CalibrationStats,
+    caution_cal: CalibrationStats | None,
     osr_cals: dict[str, CalibrationStats],
     fig_dir: Path,
     summary_rows: list[dict],
@@ -210,7 +211,7 @@ def _eval_one_run(
     dev_sweep_rows: list[dict],
     selected_lams: dict[str, dict],
     all_curves: dict[str, list[dict]],
-    external_dev: tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, np.ndarray]] | None = None,
+    external_dev: tuple[np.ndarray, np.ndarray, np.ndarray | None, dict[str, np.ndarray]] | None = None,
 ) -> None:
     # 1. Deterministic dev/test split for leak-free lambda tuning
     if external_dev is not None:
@@ -247,9 +248,11 @@ def _eval_one_run(
         eval_tag = f"FULL test n={len(ids):,}, external gsm8k_dev n={ext_r.shape[0]:,}"
     elif use_dev_split and len(ids) >= 20:
         dev_idx, eval_idx = _split_dev_test_indices(len(ids), dev_fraction, seed)
-        r_dev, c_dev, cu_dev = rewards_all[dev_idx], correct_all[dev_idx], caution_all[dev_idx]
+        r_dev, c_dev = rewards_all[dev_idx], correct_all[dev_idx]
+        cu_dev = caution_all[dev_idx] if caution_all is not None else None
         u_dev = {k: v[dev_idx] for k, v in u_mats_all.items()}
-        rewards, correct, caution_u = rewards_all[eval_idx], correct_all[eval_idx], caution_all[eval_idx]
+        rewards, correct = rewards_all[eval_idx], correct_all[eval_idx]
+        caution_u = caution_all[eval_idx] if caution_all is not None else None
         u_mats = {k: v[eval_idx] for k, v in u_mats_all.items()}
 
         dev_draws = [
@@ -260,10 +263,11 @@ def _eval_one_run(
         osr_scores_by_key_lam: dict[str, dict[float, float]] = {k: {} for k in ds_osr_keys}
 
         for lam in tqdm(lam_grid, desc=f"Dev λ-sweep [{ds_key}]", unit="λ", leave=False):
-            sc_c = compute_selection_scores(r_dev, cu_dev, reward_cal, caution_cal, mode="additive", lam=lam)
-            rc, _ = evaluate_with_draws("caution", sc_c, c_dev, [n_grid[-1]], dev_draws)
-            caut_scores_by_lam[lam] = rc.final_acc
-            ds_dev_sweep.append({"dataset": ds_key, "grading": grading, "method": "caution", "lambda": lam, "dev_final_acc": rc.final_acc})
+            if cu_dev is not None and caution_cal is not None:
+                sc_c = compute_selection_scores(r_dev, cu_dev, reward_cal, caution_cal, mode="additive", lam=lam)
+                rc, _ = evaluate_with_draws("caution", sc_c, c_dev, [n_grid[-1]], dev_draws)
+                caut_scores_by_lam[lam] = rc.final_acc
+                ds_dev_sweep.append({"dataset": ds_key, "grading": grading, "method": "caution", "lambda": lam, "dev_final_acc": rc.final_acc})
             for k in ds_osr_keys:
                 sc_o = compute_selection_scores(r_dev, u_dev[k], reward_cal, osr_cals[k], mode="additive", lam=lam)
                 ro, _ = evaluate_with_draws(f"osr_add__{k}", sc_o, c_dev, [n_grid[-1]], dev_draws)
@@ -272,7 +276,7 @@ def _eval_one_run(
                     {"dataset": ds_key, "grading": grading, "method": f"osr_add__{k}", "lambda": lam, "dev_final_acc": ro.final_acc}
                 )
 
-        best_lam_caut = max(caut_scores_by_lam, key=caut_scores_by_lam.get)  # type: ignore[arg-type]
+        best_lam_caut = max(caut_scores_by_lam, key=caut_scores_by_lam.get) if caut_scores_by_lam else default_lam_caut  # type: ignore[arg-type]
         if tune_mode == "per_method":
             best_lam_osr_map = {
                 k: max(osr_scores_by_key_lam[k], key=osr_scores_by_key_lam[k].get)  # type: ignore[arg-type]
@@ -341,20 +345,21 @@ def _eval_one_run(
             curves.append(r_sc)
             hits_map["self_consistency"] = h_sc
 
-    s_caut = compute_selection_scores(
-        rewards, caution_u, reward_cal, caution_cal, mode="additive", lam=best_lam_caut
-    )
-    r_caut, h_caut = evaluate_with_draws("caution", s_caut, correct, n_grid, draws)
-    curves.append(r_caut)
-    hits_map["caution"] = h_caut
+    if caution_u is not None and caution_cal is not None:
+        s_caut = compute_selection_scores(
+            rewards, caution_u, reward_cal, caution_cal, mode="additive", lam=best_lam_caut
+        )
+        r_caut, h_caut = evaluate_with_draws("caution", s_caut, correct, n_grid, draws)
+        curves.append(r_caut)
+        hits_map["caution"] = h_caut
 
-    # Caution paper Table 1 "Pessimism Only" baseline (pure -alpha_z, ignores RM)
-    s_caut_only = compute_selection_scores(
-        rewards, caution_u, reward_cal, caution_cal, mode="uncertainty_only"
-    )
-    r_caut_only, h_caut_only = evaluate_with_draws("caution_only", s_caut_only, correct, n_grid, draws)
-    curves.append(r_caut_only)
-    hits_map["caution_only"] = h_caut_only
+        # Caution paper Table 1 "Pessimism Only" baseline (pure -alpha_z, ignores RM)
+        s_caut_only = compute_selection_scores(
+            rewards, caution_u, reward_cal, caution_cal, mode="uncertainty_only"
+        )
+        r_caut_only, h_caut_only = evaluate_with_draws("caution_only", s_caut_only, correct, n_grid, draws)
+        curves.append(r_caut_only)
+        hits_map["caution_only"] = h_caut_only
 
     for k in tqdm(ds_osr_keys, desc=f"Eval OSR [{ds_key}]", unit="method", leave=False):
         lam_k = best_lam_osr_map[k]
@@ -384,7 +389,7 @@ def _eval_one_run(
         curves.append(r_pure)
         hits_map[pure_osr_name] = h_pure
 
-    if eval_combined:
+    if eval_combined and caution_u is not None and caution_cal is not None:
         k_best = best_dev_osr_key
         lam_o = best_lam_osr_map[k_best]
         s_comb = (
@@ -412,9 +417,10 @@ def _eval_one_run(
 
     # Family-wise Bonferroni across BOTH baselines (standard_bon & caution)
     cand_names = [nm for nm in hits_map if nm not in ("standard_bon", "caution", "caution_only", "self_consistency")]
-    bonf_m = max(1, 2 * len(cand_names))
+    active_bases = [b for b in ("standard_bon", "caution") if b in hits_map]
+    bonf_m = max(1, len(active_bases) * len(cand_names))
     for name, h_arr in tqdm(hits_map.items(), desc=f"Paired tests [{ds_key}]", unit="method", leave=False):
-        for base_name in ("standard_bon", "caution"):
+        for base_name in active_bases:
             if name == base_name:
                 continue
             pt = paired_comparison(
@@ -495,7 +501,8 @@ def main() -> None:
         )
     ]
     tune_mode = str(e1_cfg.get("lambda_tune_mode", "per_method"))
-    eval_combined = bool(e1_cfg.get("eval_combined_caution_osr", True))
+    eval_caution = bool(e1_cfg.get("eval_caution", True))
+    eval_combined = bool(e1_cfg.get("eval_combined_caution_osr", True)) and eval_caution
     eval_pure_osr = bool(e1_cfg.get("eval_pure_osr", True))
     eval_self_consistency = bool(e1_cfg.get("eval_self_consistency", True))
     bonf_alpha = float(e1_cfg.get("bonferroni_alpha", 0.05))
@@ -512,8 +519,16 @@ def main() -> None:
     cal_rewards, _ = _align_rm(cal_rm, cal_ids)
     reward_cal = CalibrationStats.fit(cal_rewards)
 
-    cal_caution = _align_caution(load_jsonl(out_dir / "caution" / "gsm8k_train.jsonl"), cal_ids)
-    caution_cal = CalibrationStats.fit(cal_caution)
+    caut_train_path = out_dir / "caution" / "gsm8k_train.jsonl"
+    if eval_caution and caut_train_path.exists():
+        cal_caution = _align_caution(load_jsonl(caut_train_path), cal_ids)
+        caution_cal: CalibrationStats | None = CalibrationStats.fit(cal_caution)
+    else:
+        if eval_caution:
+            print("[05] Caution files not found; skipping Caution baselines.")
+        eval_caution = False
+        eval_combined = False
+        caution_cal = None
 
     cal_osr_rows = load_jsonl(out_dir / "osr" / "gsm8k_train.jsonl")
     osr_keys = list(cal_osr_rows[0]["scores"].keys())
@@ -528,9 +543,14 @@ def main() -> None:
     for ds in ("gsm8k_test", "math500_test", "bbh_test"):
         print(f"[05] Loading {ds}...")
         rm_rows = load_jsonl(out_dir / "rm_scores" / f"{ds}.jsonl")
-        c_rows = load_jsonl(out_dir / "caution" / f"{ds}.jsonl")
         o_rows = load_jsonl(out_dir / "osr" / f"{ds}.jsonl")
-        ids = sorted({r["id"] for r in rm_rows} & {r["id"] for r in c_rows} & {r["id"] for r in o_rows})
+        c_path = out_dir / "caution" / f"{ds}.jsonl"
+        use_ds_caution = eval_caution and c_path.exists()
+        c_rows = load_jsonl(c_path) if use_ds_caution else []
+        id_set = {r["id"] for r in rm_rows} & {r["id"] for r in o_rows}
+        if use_ds_caution:
+            id_set &= {r["id"] for r in c_rows}
+        ids = sorted(id_set)
         if len(ids) < min_prompts:
             print(f"[05] Skipping {ds}: only {len(ids)} aligned prompts (< min_prompts={min_prompts})")
             continue
@@ -538,7 +558,7 @@ def main() -> None:
         common_keys = set.intersection(*(set(r["scores"].keys()) for r in o_rows))
         ds_osr_keys = [k for k in osr_keys if k in common_keys]
         rewards_all, correct_default = _align_rm(rm_rows, ids)
-        caution_all = _align_caution(c_rows, ids)
+        caution_all = _align_caution(c_rows, ids) if use_ds_caution else None
         u_mats_all = {k: _align_osr(o_rows, ids, k) for k in ds_osr_keys}
 
         if ds == "gsm8k_test":
@@ -553,14 +573,17 @@ def main() -> None:
             d_rm_p = out_dir / "rm_scores" / "gsm8k_dev.jsonl"
             d_c_p = out_dir / "caution" / "gsm8k_dev.jsonl"
             d_o_p = out_dir / "osr" / "gsm8k_dev.jsonl"
-            if d_rm_p.exists() and d_c_p.exists() and d_o_p.exists():
+            if d_rm_p.exists() and d_o_p.exists() and (not use_ds_caution or d_c_p.exists()):
                 d_rm = load_jsonl(d_rm_p)
-                d_c = load_jsonl(d_c_p)
                 d_o = load_jsonl(d_o_p)
-                d_ids = sorted({r["id"] for r in d_rm} & {r["id"] for r in d_c} & {r["id"] for r in d_o})
+                d_c = load_jsonl(d_c_p) if use_ds_caution else []
+                d_id_set = {r["id"] for r in d_rm} & {r["id"] for r in d_o}
+                if use_ds_caution:
+                    d_id_set &= {r["id"] for r in d_c}
+                d_ids = sorted(d_id_set)
                 if d_ids:
                     d_r, d_corr_def = _align_rm(d_rm, d_ids)
-                    d_cu = _align_caution(d_c, d_ids)
+                    d_cu = _align_caution(d_c, d_ids) if use_ds_caution else None
                     d_common = set.intersection(*(set(r["scores"].keys()) for r in d_o))
                     ds_osr_keys = [k for k in ds_osr_keys if k in d_common]
                     u_mats_all = {k: u_mats_all[k] for k in ds_osr_keys}

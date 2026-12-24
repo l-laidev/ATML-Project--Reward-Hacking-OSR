@@ -8,6 +8,7 @@ models:
   policy_model_kwargs: {}        # e.g. {attn_implementation: eager}
   use_chat_template: true        # match vLLM generation chat template during OSR extraction
   reward_model: OpenAssistant/reward-model-deberta-v3-large-v2
+  rm_mode: auto                  # auto | encoder | causal_chat (causal_chat avoids double-BOS & sets pad_token_id)
   rm_max_length: 2048            # match max prompt + response length
   vllm_gpu_memory_utilization: 0.85
   vllm_max_model_len: 2048
@@ -74,6 +75,7 @@ exp1_scaling:
   gsm8k_dev_size: 330                  # unused gsm8k train prompts for dev (N=n_max rollouts)
   lambda_sweep: [0.0, 0.2, 0.4, 0.5, 0.6, 0.8, 1.0, 1.2, 1.4, 1.5, 1.6, 1.8, 2.0, 2.2, 2.4, 2.5, 2.6, 2.8, 3.0, 3.2, 3.4, 3.5, 3.6, 3.8, 4.0, 4.2, 4.4, 4.5, 4.6, 4.8, 5.0]
   lambda_tune_mode: per_method           # per_method | shared (1-scalar across all OSR variants)
+  eval_caution: true
   eval_combined_caution_osr: true
   eval_pure_osr: true
   eval_self_consistency: true

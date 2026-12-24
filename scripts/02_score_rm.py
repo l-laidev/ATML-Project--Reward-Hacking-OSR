@@ -51,6 +51,7 @@ def main() -> None:
     rm = RewardModelWrapper(
         cfg["models"]["reward_model"],
         max_length=int(cfg["models"].get("rm_max_length", 2048)),
+        rm_mode=str(cfg["models"].get("rm_mode", "auto")),
     )
     for split in ("gsm8k_train", "gsm8k_dev", "gsm8k_test", "math500_test", "bbh_test"):
         _score_split(rm, rollout_dir / f"{split}.jsonl", rm_dir / f"{split}.jsonl", bs, split)

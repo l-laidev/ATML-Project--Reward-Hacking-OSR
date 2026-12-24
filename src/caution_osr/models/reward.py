@@ -19,6 +19,7 @@ class RewardModelWrapper:
         device: str | None = None,
         torch_dtype: torch.dtype = torch.bfloat16,
         max_length: int = 2048,
+        rm_mode: str = "auto",
     ) -> None:
         self.model_name = model_name
         self.max_length = int(max_length)
@@ -31,7 +32,14 @@ class RewardModelWrapper:
             torch_dtype=torch_dtype if self.device == "cuda" else torch.float32,
         ).to(self.device)
         self.model.eval()
-        self.is_deberta = "deberta" in model_name.lower() or "oasst" in model_name.lower()
+        if rm_mode not in ("auto", "encoder", "causal_chat"):
+            raise ValueError(f"Unknown rm_mode: {rm_mode}")
+        if self.model.config.pad_token_id is None and self.tokenizer.pad_token_id is not None:
+            self.model.config.pad_token_id = self.tokenizer.pad_token_id
+        if rm_mode == "auto":
+            self.is_deberta = "deberta" in model_name.lower() or "oasst" in model_name.lower()
+        else:
+            self.is_deberta = rm_mode == "encoder"
         self.truncated_count = 0
 
     def tokenize_pairs(
@@ -58,11 +66,15 @@ class RewardModelWrapper:
                 )
                 for p, r in zip(prompts, responses)
             ]
+            add_special = not (
+                self.tokenizer.bos_token and all(t.startswith(self.tokenizer.bos_token) for t in texts)
+            )
             enc = self.tokenizer(
                 texts,
                 padding=True,
                 truncation=True,
                 max_length=limit,
+                add_special_tokens=add_special,
                 return_tensors="pt",
             )
 
