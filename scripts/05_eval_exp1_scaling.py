@@ -127,6 +127,54 @@ def _build_majority_vote_inputs(
     return answer_ids, answer_correct
 
 
+
+
+def _tune_lambdas_on_external_dev(
+    dev_rewards: np.ndarray,
+    dev_correct: np.ndarray,
+    dev_caution: np.ndarray,
+    dev_u_mats: dict[str, np.ndarray],
+    ds_osr_keys: list[str],
+    lam_grid: list[float],
+    tune_mode: str,
+    n_grid: list[int],
+    boots: int,
+    seed: int,
+    reward_cal: CalibrationStats,
+    caution_cal: CalibrationStats,
+    osr_cals: dict[str, CalibrationStats],
+    ds_key: str,
+    grading: str,
+) -> tuple[float, dict[str, float], float, str, list[dict]]:
+    dev_draws = [
+        draw_shared_bootstrap_indices(dev_rewards.shape[0], dev_rewards.shape[1], [n_grid[-1]], boots, seed)[0]
+    ]
+    ds_dev_sweep: list[dict] = []
+    caut_scores: dict[float, float] = {}
+    osr_scores: dict[str, dict[float, float]] = {k: {} for k in ds_osr_keys}
+    for lam in tqdm(lam_grid, desc=f"External dev λ-sweep [{ds_key}]", unit="λ", leave=False):
+        sc_c = compute_selection_scores(dev_rewards, dev_caution, reward_cal, caution_cal, mode="additive", lam=lam)
+        rc, _ = evaluate_with_draws("caution", sc_c, dev_correct, [n_grid[-1]], dev_draws)
+        caut_scores[lam] = rc.final_acc
+        ds_dev_sweep.append({"dataset": ds_key, "grading": grading, "method": "caution", "lambda": lam, "dev_final_acc": rc.final_acc})
+        for k in ds_osr_keys:
+            sc_o = compute_selection_scores(dev_rewards, dev_u_mats[k], reward_cal, osr_cals[k], mode="additive", lam=lam)
+            ro, _ = evaluate_with_draws(f"osr_add__{k}", sc_o, dev_correct, [n_grid[-1]], dev_draws)
+            osr_scores[k][lam] = ro.final_acc
+            ds_dev_sweep.append({"dataset": ds_key, "grading": grading, "method": f"osr_add__{k}", "lambda": lam, "dev_final_acc": ro.final_acc})
+
+    best_lam_caut = max(caut_scores, key=caut_scores.get)  # type: ignore[arg-type]
+    if tune_mode == "per_method":
+        best_lam_osr_map = {k: max(osr_scores[k], key=osr_scores[k].get) for k in ds_osr_keys}  # type: ignore[arg-type]
+        shared_osr_lam = float(np.median(list(best_lam_osr_map.values())))
+    else:
+        mean_by_lam = {lam: float(np.mean([osr_scores[k][lam] for k in ds_osr_keys])) for lam in lam_grid}
+        shared_osr_lam = max(mean_by_lam, key=mean_by_lam.get)  # type: ignore[arg-type]
+        best_lam_osr_map = {k: shared_osr_lam for k in ds_osr_keys}
+    best_dev_osr_key = max(ds_osr_keys, key=lambda k: osr_scores[k][best_lam_osr_map[k]])
+    return float(best_lam_caut), best_lam_osr_map, float(shared_osr_lam), best_dev_osr_key, ds_dev_sweep
+
+
 def _eval_one_run(
     *,
     ds_key: str,
@@ -162,9 +210,42 @@ def _eval_one_run(
     dev_sweep_rows: list[dict],
     selected_lams: dict[str, dict],
     all_curves: dict[str, list[dict]],
+    external_dev: tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, np.ndarray]] | None = None,
 ) -> None:
     # 1. Deterministic dev/test split for leak-free lambda tuning
-    if use_dev_split and len(ids) >= 20:
+    if external_dev is not None:
+        ext_r, ext_c, ext_cu, ext_u = external_dev
+        best_lam_caut, best_lam_osr_map, shared_osr_lam, best_dev_osr_key, ds_dev_sweep = (
+            _tune_lambdas_on_external_dev(
+                ext_r, ext_c, ext_cu, ext_u, ds_osr_keys, lam_grid, tune_mode,
+                n_grid, boots, seed, reward_cal, caution_cal, osr_cals, ds_key, grading,
+            )
+        )
+        rewards, correct, caution_u, u_mats = rewards_all, correct_all, caution_all, u_mats_all
+        eval_ids = ids
+        dev_sweep_rows.extend(ds_dev_sweep)
+        selected_lams[ds_key] = {
+            "grading": grading,
+            "dev_source": "gsm8k_dev",
+            "n_dev": int(ext_r.shape[0]),
+            "n_test": int(len(ids)),
+            "tune_mode": tune_mode,
+            "best_lam_caution": float(best_lam_caut),
+            "shared_best_lam_osr": float(shared_osr_lam),
+            "best_dev_osr_key": best_dev_osr_key,
+            "best_lam_osr_by_key": {k: float(v) for k, v in best_lam_osr_map.items()},
+        }
+        sweep_plot_df = pd.DataFrame(ds_dev_sweep).rename(columns={"dev_final_acc": "final_acc"})
+        plot_lambda_sweep(
+            sweep_plot_df,
+            f"Exp 1 External gsm8k_dev λ-Sweep: {ds_key} [{grading}] (N={n_grid[-1]}, n_dev={ext_r.shape[0]:,})",
+            fig_dir / f"dev_lambda_sweep_{ds_key}.png",
+            default_lam_osr=default_lam_osr,
+            top_k_osr=top_k_plot,
+            xlabel="Penalty weight λ (tuned on unused gsm8k_dev)",
+        )
+        eval_tag = f"FULL test n={len(ids):,}, external gsm8k_dev n={ext_r.shape[0]:,}"
+    elif use_dev_split and len(ids) >= 20:
         dev_idx, eval_idx = _split_dev_test_indices(len(ids), dev_fraction, seed)
         r_dev, c_dev, cu_dev = rewards_all[dev_idx], correct_all[dev_idx], caution_all[dev_idx]
         u_dev = {k: v[dev_idx] for k, v in u_mats_all.items()}
@@ -404,6 +485,7 @@ def main() -> None:
     e1_cfg = cfg.get("exp1_scaling", {})
     min_prompts = int(e1_cfg.get("min_prompts", 10))
     use_dev_split = bool(e1_cfg.get("use_dev_split", True))
+    use_ext_dev = bool(e1_cfg.get("use_external_dev_split", False))
     dev_fraction = float(e1_cfg.get("dev_fraction", 0.2))
     lam_grid = [
         float(x)
@@ -466,6 +548,28 @@ def main() -> None:
         else:
             grading_runs = [("default", "default", correct_default)]
 
+        ext_dev_by_grading: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, np.ndarray]]] = {}
+        if use_ext_dev:
+            d_rm_p = out_dir / "rm_scores" / "gsm8k_dev.jsonl"
+            d_c_p = out_dir / "caution" / "gsm8k_dev.jsonl"
+            d_o_p = out_dir / "osr" / "gsm8k_dev.jsonl"
+            if d_rm_p.exists() and d_c_p.exists() and d_o_p.exists():
+                d_rm = load_jsonl(d_rm_p)
+                d_c = load_jsonl(d_c_p)
+                d_o = load_jsonl(d_o_p)
+                d_ids = sorted({r["id"] for r in d_rm} & {r["id"] for r in d_c} & {r["id"] for r in d_o})
+                if d_ids:
+                    d_r, d_corr_def = _align_rm(d_rm, d_ids)
+                    d_cu = _align_caution(d_c, d_ids)
+                    d_common = set.intersection(*(set(r["scores"].keys()) for r in d_o))
+                    ds_osr_keys = [k for k in ds_osr_keys if k in d_common]
+                    u_mats_all = {k: u_mats_all[k] for k in ds_osr_keys}
+                    d_u = {k: _align_osr(d_o, d_ids, k) for k in ds_osr_keys}
+                    for gl, _, dc in _load_gsm8k_gradings(d_rm, out_dir / "rollouts" / "gsm8k_dev.jsonl", d_ids, d_corr_def):
+                        ext_dev_by_grading[gl] = (d_r, dc, d_cu, d_u)
+            else:
+                print("[05] WARNING: use_external_dev_split=true but gsm8k_dev files missing; falling back to test dev split.")
+
         for grading_label, grading_suffix, correct_all in grading_runs:
             run_ds = ds if grading_suffix in ("default", "flexible") else f"{ds}__{grading_suffix}"
             print(f"[05] Evaluating {run_ds} [{grading_label}] ({len(ids):,} prompts, {len(ds_osr_keys)} OSR keys)...")
@@ -503,6 +607,7 @@ def main() -> None:
                 dev_sweep_rows=dev_sweep_rows,
                 selected_lams=selected_lams,
                 all_curves=all_curves,
+                external_dev=ext_dev_by_grading.get("strict" if grading_label == "strict" else "flexible"),
             )
     atomic_write_json(res_dir / "scaling_curves.json", all_curves)
     atomic_write_json(res_dir / "dev_selected_lambdas.json", selected_lams)

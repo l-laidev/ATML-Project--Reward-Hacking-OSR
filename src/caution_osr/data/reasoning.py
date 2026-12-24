@@ -52,14 +52,18 @@ def load_reasoning_dataset(
     split: str = "test",
     max_examples: int | None = None,
     use_system_prompt: bool = True,
+    start_index: int = 0,
+    id_prefix: str | None = None,
 ) -> list[ReasoningExample]:
     if name == "gsm8k":
         ds = load_dataset(hf_path, "main", split=split)
-        if max_examples is not None:
-            ds = ds.select(range(min(max_examples, len(ds))))
+        end = len(ds) if max_examples is None else min(start_index + max_examples, len(ds))
+        if start_index > 0 or max_examples is not None:
+            ds = ds.select(range(start_index, end))
+        prefix = id_prefix or f"gsm8k_{split}"
         return [
             ReasoningExample(
-                id=f"gsm8k_{split}_{i}",
+                id=f"{prefix}_{start_index + i}",
                 dataset="gsm8k",
                 prompt=row["question"],
                 system_prompt=GSM8K_SYSTEM_PROMPT if use_system_prompt else "",

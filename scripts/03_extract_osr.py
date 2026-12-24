@@ -19,6 +19,9 @@ def _extract_split(
     label: str,
 ) -> None:
     o_cfg = cfg["osr"]
+    if not rollout_file.exists():
+        print(f"[03] Skipping {label}: {rollout_file} not found")
+        return
     rows = load_jsonl(rollout_file)
     done = completed_ids(out_jsonl)
     pending = [r for r in rows if r["id"] not in done]
@@ -81,7 +84,7 @@ def main() -> None:
         model_kwargs=m_cfg.get("policy_model_kwargs"),
         use_chat_template=bool(m_cfg.get("use_chat_template", True)),
     )
-    for split in ("gsm8k_train", "gsm8k_test", "math500_test", "bbh_test"):
+    for split in ("gsm8k_train", "gsm8k_dev", "gsm8k_test", "math500_test", "bbh_test"):
         _extract_split(
             inspector,
             rollout_dir / f"{split}.jsonl",

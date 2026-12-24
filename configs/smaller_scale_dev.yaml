@@ -1,0 +1,7 @@
+base_config: configs/smaller_scale.yaml
+output_dir: outputs_smaller_scale
+
+exp1_scaling:
+  use_external_dev_split: true
+  gsm8k_dev_start: 5000
+  gsm8k_dev_size: 250

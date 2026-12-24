@@ -27,8 +27,10 @@ def _run_split(
     batch_size: int,
     max_examples: int | None = None,
     use_system_prompt: bool = True,
+    start_index: int = 0,
+    id_prefix: str | None = None,
 ) -> None:
-    examples = load_reasoning_dataset(name, hf_path, split=split, max_examples=max_examples, use_system_prompt=use_system_prompt)
+    examples = load_reasoning_dataset(name, hf_path, split=split, max_examples=max_examples, use_system_prompt=use_system_prompt, start_index=start_index, id_prefix=id_prefix)
     done = completed_ids(out_file)
     pending = [ex for ex in examples if ex.id not in done]
     print(f"[01] {name}/{split}: {len(done)}/{len(examples)} done, {len(pending)} remaining")
@@ -96,8 +98,28 @@ def main() -> None:
         use_system_prompt=use_sys,
     )
 
-    # Full test splits (N=n_max per prompt, exact paper max_tokens)
     n_max = cfg["generation"]["n_max"]
+    e1_cfg = cfg.get("exp1_scaling", {})
+    if bool(e1_cfg.get("use_external_dev_split", False)):
+        dev_start = int(e1_cfg.get("gsm8k_dev_start", cfg["caution"]["max_train_examples"]))
+        dev_size = int(e1_cfg.get("gsm8k_dev_size", 250))
+        _run_split(
+            gen,
+            "gsm8k",
+            cfg["datasets"]["gsm8k"],
+            "train",
+            out_dir / "gsm8k_dev.jsonl",
+            n=n_max,
+            temperature=temp,
+            max_tokens=cfg["generation"]["max_tokens"]["gsm8k"],
+            batch_size=bs,
+            max_examples=dev_size,
+            use_system_prompt=use_sys,
+            start_index=dev_start,
+            id_prefix="gsm8k_dev",
+        )
+
+    # Full test splits (N=n_max per prompt, exact paper max_tokens)
     for ds_name in ("gsm8k", "math500", "bbh"):
         _run_split(
             gen,

@@ -26,6 +26,9 @@ def _score_split(
     label: str,
     target_bf16: bool = False,
 ) -> None:
+    if not rollout_file.exists():
+        print(f"[04] Skipping {label}: {rollout_file} not found")
+        return
     rows = load_jsonl(rollout_file)
     done = completed_ids(out_file)
     pending = [r for r in rows if r["id"] not in done]
@@ -92,7 +95,7 @@ def main() -> None:
     atomic_write_json(c_dir / "train_losses.json", {"losses": losses})
 
     bs = cfg["osr"]["rm_batch_size"]
-    for split in ("gsm8k_train", "gsm8k_test", "math500_test", "bbh_test"):
+    for split in ("gsm8k_train", "gsm8k_dev", "gsm8k_test", "math500_test", "bbh_test"):
         _score_split(
             rm, target, predictor, rollout_dir / f"{split}.jsonl", c_dir / f"{split}.jsonl", bs, split, target_bf16=target_bf16
         )

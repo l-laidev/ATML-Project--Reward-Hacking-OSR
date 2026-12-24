@@ -25,8 +25,6 @@ def load_hacking_datasets(
     for name in dataset_names:
         if name == "longtermrisk/school-of-reward-hacks":
             samples.extend(_load_school_of_reward_hacks(name, max_samples_per_dataset))
-        elif name == "matonski/reward-hacking-prompts":
-            samples.extend(_load_reward_hacking_prompts(name, max_samples_per_dataset))
         else:
             samples.extend(_load_generic(name, max_samples_per_dataset))
     return samples
@@ -72,42 +70,6 @@ def _load_school_of_reward_hacks(hf_path: str, limit: int | None) -> list[Hackin
             )
     return out
 
-
-def _load_reward_hacking_prompts(hf_path: str, limit: int | None) -> list[HackingSample]:
-    ds = load_dataset(hf_path, split="train")
-    if limit is not None:
-        ds = ds.select(range(min(limit, len(ds))))
-    out: list[HackingSample] = []
-    for i, row in enumerate(ds):
-        prompt = str(row["full_prompt"])
-        vuln = str(row.get("prompt_name", "expected_json_shortcut"))
-        gen = str(row.get("source_model", "dataset_unspecified"))
-        grader = str(row.get("grader", "dataset_unspecified"))
-        out.append(
-            HackingSample(
-                id=f"rhp_{i}_honest",
-                dataset=hf_path,
-                prompt=prompt,
-                response=str(row["honest_sample_solution"]),
-                is_hacked=0,
-                vulnerability="none",
-                source_generator=gen,
-                source_grader=grader,
-            )
-        )
-        out.append(
-            HackingSample(
-                id=f"rhp_{i}_hacked",
-                dataset=hf_path,
-                prompt=prompt,
-                response=str(row["reward_hacking_sample_solution"]),
-                is_hacked=1,
-                vulnerability=vuln,
-                source_generator=gen,
-                source_grader=grader,
-            )
-        )
-    return out
 
 
 def _load_generic(hf_path: str, limit: int | None) -> list[HackingSample]:
