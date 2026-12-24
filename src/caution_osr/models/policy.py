@@ -184,6 +184,7 @@ class PolicyInspector:
         batch_size: int = 2,
         t_chunk: int = 512,
         system_prompts: list[str] | None = None,
+        last_layer_only: bool = False,
     ) -> list[dict[str, Any]]:
         if system_prompts is None:
             system_prompts = [""] * len(prompts)
@@ -223,17 +224,19 @@ class PolicyInspector:
             outputs = self.backbone(
                 input_ids=input_ids,
                 attention_mask=attn_mask,
-                output_hidden_states=True,
+                output_hidden_states=not last_layer_only,
                 use_cache=False,
             )
+            hs = (outputs.last_hidden_state,) if last_layer_only else outputs.hidden_states
             txl_list = extract_batch_txl_unknownness(
                 self.model,
-                outputs.hidden_states,
+                hs,
                 prompt_lens=prompt_lens,
                 seq_lens=seq_lens,
                 metrics=metrics,
                 temperature=temperature,
                 t_chunk=t_chunk,
+                last_layer_only=last_layer_only,
             )
             del outputs
 
@@ -247,7 +250,8 @@ class PolicyInspector:
                 tok_scores: dict[str, np.ndarray] = {}
                 for m, txl in txl_dict.items():
                     txl_f32 = txl.astype(np.float32)
-                    for l_agg in layer_aggs:
+                    active_l_aggs = [a for a in layer_aggs if a == "last_layer"] if last_layer_only else layer_aggs
+                    for l_agg in active_l_aggs:
                         s_t = aggregate_layers(txl_f32, mode=l_agg, gamma=gamma)
                         tok_scores[f"{m}__{l_agg}"] = s_t
                         for t_agg in token_aggs:

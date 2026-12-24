@@ -37,6 +37,9 @@ caution:
   predictor_layers: 10
   arch: simplified            # simplified | full (full mirrors DeBERTa encoder w/ rel_embeddings)
   use_pos_enc: true           # true | false (sinusoidal PE for arch: simplified)
+  target_truncate_layers: true # truncation of TargetNetwork encoder to target_layers
+  target_bf16: false
+  keep_optimizer_after_done: false # drop state after final epoch
   pooling: mean               # mean | cls
   embedding: shared_trainable # shared_trainable | shared_frozen | separate
   use_projection: true
@@ -55,6 +58,8 @@ osr:
   temperature: 1.0
   lambda_weight: 0.5
   save_raw_txl: true
+  save_raw_txl_datasets: null  # e.g. [gsm8k_train, gsm8k_test], null = all splits
+  last_layer_only_datasets: [] # e.g. [math500_test, bbh_test]
   max_raw_candidates_cal: 1
   max_seq_len: 2048
   osr_batch_size: 2

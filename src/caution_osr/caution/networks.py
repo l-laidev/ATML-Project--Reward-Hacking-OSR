@@ -72,25 +72,49 @@ class SinusoidalPositionalEncoding(nn.Module):
 class TargetNetwork(nn.Module):
     """Frozen first-L layers of the Reward Model (Caution target)."""
 
-    def __init__(self, rm_model: nn.Module, num_layers: int = 10, pooling: str = "mean") -> None:
+    def __init__(
+        self,
+        rm_model: nn.Module,
+        num_layers: int = 10,
+        pooling: str = "mean",
+        truncate_layers: bool = True,
+    ) -> None:
         super().__init__()
         if pooling not in ("mean", "cls"):
             raise ValueError(f"Unknown pooling mode: {pooling}")
         self.num_layers = num_layers
         self.pooling = pooling
+        self.truncated = False
         self.rm_copy = copy.deepcopy(rm_model)
+        if truncate_layers:
+            backbone = _get_backbone(self.rm_copy)
+            enc = _get_encoder(backbone)
+            if enc is not None and hasattr(enc, "layer") and hasattr(enc, "get_attention_mask"):
+                # Exact truncation: DeBERTa applies LayerNorm inside each layer (post-LN),
+                # so encoder output after layer[:L] equals hidden_states[L] exactly.
+                enc.layer = nn.ModuleList(list(enc.layer)[: min(num_layers, len(enc.layer))])
+                self.truncated_backbone = backbone
+                self.truncated = True
         for p in self.rm_copy.parameters():
             p.requires_grad = False
         self.rm_copy.eval()
 
     @torch.no_grad()
     def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
-        out = self.rm_copy(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            output_hidden_states=True,
-        )
-        h_l = out.hidden_states[self.num_layers]
+        if self.truncated:
+            out = self.truncated_backbone(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                output_hidden_states=False,
+            )
+            h_l = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
+        else:
+            out = self.rm_copy(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                output_hidden_states=True,
+            )
+            h_l = out.hidden_states[self.num_layers]
         if self.pooling == "cls":
             return h_l[:, 0, :]
         mask = attention_mask.unsqueeze(-1).to(h_l.dtype)

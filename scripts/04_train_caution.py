@@ -24,6 +24,7 @@ def _score_split(
     out_file: Path,
     batch_size: int,
     label: str,
+    target_bf16: bool = False,
 ) -> None:
     rows = load_jsonl(rollout_file)
     done = completed_ids(out_file)
@@ -33,7 +34,7 @@ def _score_split(
     for row in tqdm(pending, desc=f"Caution eval {label}", unit="prompt"):
         resps = row["responses"]
         errs = compute_caution_uncertainty(
-            rm, target, predictor, [row["prompt"]] * len(resps), resps, batch_size=batch_size
+            rm, target, predictor, [row["prompt"]] * len(resps), resps, batch_size=batch_size, target_bf16=target_bf16
         )
         append_jsonl(out_file, {"id": row["id"], "uncertainty": errs})
 
@@ -61,7 +62,10 @@ def main() -> None:
     )
     pooling = str(c_cfg.get("pooling", "mean"))
     use_pos_enc = bool(c_cfg.get("use_pos_enc", True))
-    target = TargetNetwork(rm.model, num_layers=c_cfg["target_layers"], pooling=pooling)
+    truncate_layers = bool(c_cfg.get("target_truncate_layers", True))
+    target_bf16 = bool(c_cfg.get("target_bf16", False))
+    keep_opt = bool(c_cfg.get("keep_optimizer_after_done", False))
+    target = TargetNetwork(rm.model, num_layers=c_cfg["target_layers"], pooling=pooling, truncate_layers=truncate_layers)
     predictor = PredictorNetwork(
         rm.model,
         num_layers=c_cfg["predictor_layers"],
@@ -83,13 +87,14 @@ def main() -> None:
         lr=c_cfg["lr"],
         epochs=c_cfg["epochs"],
         warmup_steps=c_cfg["warmup_steps"],
+        keep_optimizer_after_done=keep_opt,
     )
     atomic_write_json(c_dir / "train_losses.json", {"losses": losses})
 
     bs = cfg["osr"]["rm_batch_size"]
     for split in ("gsm8k_train", "gsm8k_test", "math500_test", "bbh_test"):
         _score_split(
-            rm, target, predictor, rollout_dir / f"{split}.jsonl", c_dir / f"{split}.jsonl", bs, split
+            rm, target, predictor, rollout_dir / f"{split}.jsonl", c_dir / f"{split}.jsonl", bs, split, target_bf16=target_bf16
         )
 
 

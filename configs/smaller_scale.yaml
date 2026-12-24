@@ -16,3 +16,5 @@ osr:
   t_chunk: 128
   rm_batch_size: 8
   max_raw_candidates_cal: 1
+  last_layer_only_datasets: [math500_test, bbh_test]
+  save_raw_txl_datasets: [gsm8k_train, gsm8k_test]

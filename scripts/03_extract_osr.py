@@ -27,6 +27,10 @@ def _extract_split(
     t_chunk = int(o_cfg.get("t_chunk", 512))
     max_cal_raw = int(o_cfg.get("max_raw_candidates_cal", 1))
     use_sys = bool(cfg["generation"].get("use_system_prompt", True))
+    last_only_ds = set(o_cfg.get("last_layer_only_datasets", []) or [])
+    last_layer_only = label in last_only_ds
+    raw_ds_cfg = o_cfg.get("save_raw_txl_datasets")
+    save_raw = bool(o_cfg["save_raw_txl"]) and (raw_ds_cfg is None or label in set(raw_ds_cfg))
 
     for row in tqdm(pending, desc=f"OSR {label}", unit="prompt"):
         resps = row["responses"]
@@ -43,9 +47,10 @@ def _extract_split(
             max_seq_len=o_cfg["max_seq_len"],
             batch_size=o_cfg["osr_batch_size"],
             t_chunk=t_chunk,
+            last_layer_only=last_layer_only,
         )
 
-        if o_cfg["save_raw_txl"] and outs:
+        if save_raw and outs:
             n_save = max_cal_raw if label == "gsm8k_train" else 1
             for j, out in enumerate(outs[:n_save]):
                 atomic_savez(raw_dir / label / f"{row['id']}_c{j}.npz", **out["txl"])

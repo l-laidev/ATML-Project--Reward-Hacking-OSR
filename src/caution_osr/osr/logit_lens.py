@@ -32,6 +32,7 @@ def extract_batch_txl_unknownness(
     metrics: list[str],
     temperature: float = 1.0,
     t_chunk: int = 512,
+    last_layer_only: bool = False,
 ) -> list[dict[str, np.ndarray]]:
     """Stream logit-lens one layer at a time with flattened response tokens and single CPU transfer."""
     norm = _get_final_norm(model)
@@ -39,7 +40,7 @@ def extract_batch_txl_unknownness(
     if lm_head is None:
         raise ValueError("Model does not expose an output unembedding head.")
 
-    layers = hidden_states[1:]
+    layers = (hidden_states[-1],) if last_layer_only else hidden_states[1:]
     bsz = len(prompt_lens)
     device = layers[0].device
     n_layers = len(layers)

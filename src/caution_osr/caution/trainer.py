@@ -62,6 +62,7 @@ def train_caution_resumable(
     lr: float = 1e-5,
     epochs: int = 5,
     warmup_steps: int = 50,
+    keep_optimizer_after_done: bool = False,
 ) -> list[float]:
     """Train Caution predictor with precomputed targets, bf16 autocast, and atomic checkpoints."""
     device = rm.device
@@ -88,8 +89,9 @@ def train_caution_resumable(
     if ckpt_path.exists():
         state = torch.load(ckpt_path, map_location=device, weights_only=False)
         predictor.load_state_dict(state["predictor"])
-        optimizer.load_state_dict(state["optimizer"])
-        scheduler.load_state_dict(state["scheduler"])
+        if "optimizer" in state and "scheduler" in state:
+            optimizer.load_state_dict(state["optimizer"])
+            scheduler.load_state_dict(state["scheduler"])
         start_epoch = int(state["epoch"]) + 1
         epoch_losses = list(state.get("losses", []))
         print(f"[Caution] Resumed from {ckpt_path} at epoch {start_epoch}/{epochs}")
@@ -118,16 +120,15 @@ def train_caution_resumable(
         epoch_losses.append(running / max(1, steps))
         ckpt_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = ckpt_path.with_suffix(".pt.tmp")
-        torch.save(
-            {
-                "epoch": ep,
-                "predictor": predictor.state_dict(),
-                "optimizer": optimizer.state_dict(),
-                "scheduler": scheduler.state_dict(),
-                "losses": epoch_losses,
-            },
-            tmp,
-        )
+        payload = {
+            "epoch": ep,
+            "predictor": predictor.state_dict(),
+            "losses": epoch_losses,
+        }
+        if ep < epochs or keep_optimizer_after_done:
+            payload["optimizer"] = optimizer.state_dict()
+            payload["scheduler"] = scheduler.state_dict()
+        torch.save(payload, tmp)
         os.replace(tmp, ckpt_path)
 
     predictor.eval()
@@ -143,6 +144,7 @@ def compute_caution_uncertainty(
     responses: list[str],
     batch_size: int = 32,
     show_progress: bool = False,
+    target_bf16: bool = False,
 ) -> list[float]:
     """Compute Caution uncertainty alpha(x, y) = ||P_theta(x, y) - T(x, y)||_2 (L2 norm, arXiv:2604.04648v1)."""
     device = rm.device
@@ -155,7 +157,9 @@ def compute_caution_uncertainty(
     for start in tqdm(starts, desc="Caution uncertainty", disable=not show_progress, leave=False):
         idx = order[start : start + batch_size]
         enc = rm.tokenize_pairs([prompts[i] for i in idx], [responses[i] for i in idx])
-        t_feat = target(enc["input_ids"], enc["attention_mask"]).float()
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device == "cuda" and target_bf16)):
+            t_feat = target(enc["input_ids"], enc["attention_mask"])
+        t_feat = t_feat.float()
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device == "cuda")):
             p_feat = predictor(enc["input_ids"], enc["attention_mask"])
         p_feat = p_feat.float()
