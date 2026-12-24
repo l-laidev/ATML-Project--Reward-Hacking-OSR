@@ -35,6 +35,7 @@ caution:
   target_layers: 10
   predictor_layers: 10
   arch: simplified            # simplified | full (full mirrors DeBERTa encoder w/ rel_embeddings)
+  pooling: mean               # mean | cls
   embedding: shared_trainable # shared_trainable | shared_frozen | separate
   use_projection: true
   lambda_weight: 0.8

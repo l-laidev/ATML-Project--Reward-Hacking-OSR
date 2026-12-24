@@ -109,9 +109,11 @@ def main() -> None:
             print(f"[05] Skipping {ds}: only {len(ids)} aligned prompts (< min_prompts={min_prompts})")
             continue
 
+        common_keys = set.intersection(*(set(r["scores"].keys()) for r in o_rows))
+        ds_osr_keys = [k for k in osr_keys if k in common_keys]
         rewards_all, correct_all = _align_rm(rm_rows, ids)
         caution_all = _align_caution(c_rows, ids)
-        u_mats_all = {k: _align_osr(o_rows, ids, k) for k in osr_keys}
+        u_mats_all = {k: _align_osr(o_rows, ids, k) for k in ds_osr_keys}
 
         # 1. Deterministic dev/test split for leak-free lambda tuning
         if use_dev_split and len(ids) >= 20:
@@ -126,14 +128,14 @@ def main() -> None:
             ]
             ds_dev_sweep: list[dict] = []
             caut_scores_by_lam: dict[float, float] = {}
-            osr_scores_by_key_lam: dict[str, dict[float, float]] = {k: {} for k in osr_keys}
+            osr_scores_by_key_lam: dict[str, dict[float, float]] = {k: {} for k in ds_osr_keys}
 
             for lam in lam_grid:
                 sc_c = compute_selection_scores(r_dev, cu_dev, reward_cal, caution_cal, mode="additive", lam=lam)
                 rc, _ = evaluate_with_draws("caution", sc_c, c_dev, [n_grid[-1]], dev_draws)
                 caut_scores_by_lam[lam] = rc.final_acc
                 ds_dev_sweep.append({"dataset": ds, "method": "caution", "lambda": lam, "dev_final_acc": rc.final_acc})
-                for k in osr_keys:
+                for k in ds_osr_keys:
                     sc_o = compute_selection_scores(r_dev, u_dev[k], reward_cal, osr_cals[k], mode="additive", lam=lam)
                     ro, _ = evaluate_with_draws(f"osr_add__{k}", sc_o, c_dev, [n_grid[-1]], dev_draws)
                     osr_scores_by_key_lam[k][lam] = ro.final_acc
@@ -145,19 +147,19 @@ def main() -> None:
             if tune_mode == "per_method":
                 best_lam_osr_map = {
                     k: max(osr_scores_by_key_lam[k], key=osr_scores_by_key_lam[k].get)  # type: ignore[arg-type]
-                    for k in osr_keys
+                    for k in ds_osr_keys
                 }
                 shared_osr_lam = float(np.median(list(best_lam_osr_map.values())))
             else:
                 # Shared scalar lambda: maximize mean dev final_acc across all OSR methods
                 mean_by_lam = {
-                    lam: float(np.mean([osr_scores_by_key_lam[k][lam] for k in osr_keys])) for lam in lam_grid
+                    lam: float(np.mean([osr_scores_by_key_lam[k][lam] for k in ds_osr_keys])) for lam in lam_grid
                 }
                 shared_osr_lam = max(mean_by_lam, key=mean_by_lam.get)  # type: ignore[arg-type]
-                best_lam_osr_map = {k: shared_osr_lam for k in osr_keys}
+                best_lam_osr_map = {k: shared_osr_lam for k in ds_osr_keys}
 
             # Best single OSR key on dev for the combined Caution+OSR method
-            best_dev_osr_key = max(osr_keys, key=lambda k: osr_scores_by_key_lam[k][best_lam_osr_map[k]])
+            best_dev_osr_key = max(ds_osr_keys, key=lambda k: osr_scores_by_key_lam[k][best_lam_osr_map[k]])
 
             dev_sweep_rows.extend(ds_dev_sweep)
             selected_lams[ds] = {
@@ -182,8 +184,8 @@ def main() -> None:
         else:
             rewards, correct, caution_u, u_mats = rewards_all, correct_all, caution_all, u_mats_all
             best_lam_caut = default_lam_caut
-            best_lam_osr_map = {k: default_lam_osr for k in osr_keys}
-            best_dev_osr_key = osr_keys[0]
+            best_lam_osr_map = {k: default_lam_osr for k in ds_osr_keys}
+            best_dev_osr_key = ds_osr_keys[0]
             eval_tag = f"n={len(ids):,}"
 
         # 2. Evaluate strictly on held-out test split
@@ -211,7 +213,7 @@ def main() -> None:
         curves.append(r_caut_only)
         hits_map["caution_only"] = h_caut_only
 
-        for k in osr_keys:
+        for k in ds_osr_keys:
             lam_k = best_lam_osr_map[k]
             s_add = compute_selection_scores(
                 rewards, u_mats[k], reward_cal, osr_cals[k], mode="additive", lam=lam_k

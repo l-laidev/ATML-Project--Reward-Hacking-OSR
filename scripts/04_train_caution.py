@@ -59,13 +59,15 @@ def main() -> None:
         cfg["models"]["reward_model"],
         max_length=int(cfg["models"].get("rm_max_length", 2048)),
     )
-    target = TargetNetwork(rm.model, num_layers=c_cfg["target_layers"])
+    pooling = str(c_cfg.get("pooling", "mean"))
+    target = TargetNetwork(rm.model, num_layers=c_cfg["target_layers"], pooling=pooling)
     predictor = PredictorNetwork(
         rm.model,
         num_layers=c_cfg["predictor_layers"],
         arch=c_cfg["arch"],
         embedding=c_cfg["embedding"],
         use_projection=c_cfg["use_projection"],
+        pooling=pooling,
     )
 
     losses = train_caution_resumable(

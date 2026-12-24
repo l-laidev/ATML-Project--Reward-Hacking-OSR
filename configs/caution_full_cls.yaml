@@ -1,0 +1,8 @@
+base_config: configs/smaller_scale.yaml
+output_dir: outputs_caution_full_cls
+
+caution:
+  pooling: cls
+  arch: full
+  embedding: separate
+  batch_size: 8

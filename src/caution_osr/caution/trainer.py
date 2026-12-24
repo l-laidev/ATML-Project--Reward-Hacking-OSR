@@ -68,7 +68,7 @@ def train_caution_resumable(
     start_epoch = 1
     epoch_losses: list[float] = []
 
-    target_feats = _precompute_targets(rm, target, prompts, responses, batch_size=max(batch_size, 32))
+    target_feats = _precompute_targets(rm, target, prompts, responses, batch_size=batch_size)
     target.to("cpu")
     if torch.cuda.is_available():
         torch.cuda.empty_cache()

@@ -72,9 +72,12 @@ class SinusoidalPositionalEncoding(nn.Module):
 class TargetNetwork(nn.Module):
     """Frozen first-L layers of the Reward Model (Caution target)."""
 
-    def __init__(self, rm_model: nn.Module, num_layers: int = 10) -> None:
+    def __init__(self, rm_model: nn.Module, num_layers: int = 10, pooling: str = "mean") -> None:
         super().__init__()
+        if pooling not in ("mean", "cls"):
+            raise ValueError(f"Unknown pooling mode: {pooling}")
         self.num_layers = num_layers
+        self.pooling = pooling
         self.rm_copy = copy.deepcopy(rm_model)
         for p in self.rm_copy.parameters():
             p.requires_grad = False
@@ -88,6 +91,8 @@ class TargetNetwork(nn.Module):
             output_hidden_states=True,
         )
         h_l = out.hidden_states[self.num_layers]
+        if self.pooling == "cls":
+            return h_l[:, 0, :]
         mask = attention_mask.unsqueeze(-1).to(h_l.dtype)
         return (h_l * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1.0)
 
@@ -103,8 +108,12 @@ class PredictorNetwork(nn.Module):
         embedding: str = "shared_trainable",
         use_projection: bool = True,
         max_pos_len: int = 4096,
+        pooling: str = "mean",
     ) -> None:
         super().__init__()
+        if pooling not in ("mean", "cls"):
+            raise ValueError(f"Unknown pooling mode: {pooling}")
+        self.pooling = pooling
         cfg = rm_model.config
         hidden_size = cfg.hidden_size
         num_heads = getattr(cfg, "num_attention_heads", 8)
@@ -168,6 +177,9 @@ class PredictorNetwork(nn.Module):
             for layer in self.layers:
                 out = layer(h, attention_mask=attention_mask)
                 h = out[0] if isinstance(out, tuple) else out
-        mask = attention_mask.unsqueeze(-1).to(h.dtype)
-        pooled = (h * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1.0)
+        if self.pooling == "cls":
+            pooled = h[:, 0, :]
+        else:
+            mask = attention_mask.unsqueeze(-1).to(h.dtype)
+            pooled = (h * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1.0)
         return self.projection(pooled)
