@@ -1,0 +1,5 @@
+base_config: configs/smaller_scale.yaml
+output_dir: outputs_no_system_prompt
+
+generation:
+  use_system_prompt: false

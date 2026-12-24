@@ -109,11 +109,13 @@ class PredictorNetwork(nn.Module):
         use_projection: bool = True,
         max_pos_len: int = 4096,
         pooling: str = "mean",
+        use_pos_enc: bool = True,
     ) -> None:
         super().__init__()
         if pooling not in ("mean", "cls"):
             raise ValueError(f"Unknown pooling mode: {pooling}")
         self.pooling = pooling
+        self.use_pos_enc = use_pos_enc
         cfg = rm_model.config
         hidden_size = cfg.hidden_size
         num_heads = getattr(cfg, "num_attention_heads", 8)
@@ -134,7 +136,11 @@ class PredictorNetwork(nn.Module):
         self.encoder_full: nn.Module | None = None
 
         if arch == "simplified":
-            self.pos_enc = SinusoidalPositionalEncoding(hidden_size, max_len=max_pos_len)
+            self.pos_enc = (
+                SinusoidalPositionalEncoding(hidden_size, max_len=max_pos_len)
+                if use_pos_enc
+                else None
+            )
             layer = nn.TransformerEncoderLayer(
                 d_model=hidden_size,
                 nhead=num_heads,
@@ -166,8 +172,8 @@ class PredictorNetwork(nn.Module):
     def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
         x = self.embeddings(input_ids)
         if self.arch == "simplified":
-            assert self.pos_enc is not None
-            x = self.pos_enc(x)
+            if self.pos_enc is not None:
+                x = self.pos_enc(x)
             h = self.encoder(x, src_key_padding_mask=(attention_mask == 0))
         elif self.encoder_full is not None:
             enc_out = self.encoder_full(x, attention_mask, output_hidden_states=False)

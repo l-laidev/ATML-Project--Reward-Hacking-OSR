@@ -26,10 +26,11 @@ def _extract_split(
 
     t_chunk = int(o_cfg.get("t_chunk", 512))
     max_cal_raw = int(o_cfg.get("max_raw_candidates_cal", 1))
+    use_sys = bool(cfg["generation"].get("use_system_prompt", True))
 
     for row in tqdm(pending, desc=f"OSR {label}", unit="prompt"):
         resps = row["responses"]
-        sys_p = str(row.get("system_prompt", ""))
+        sys_p = str(row.get("system_prompt", "")) if use_sys else ""
         outs = inspector.extract_batch(
             prompts=[row["prompt"]] * len(resps),
             system_prompts=[sys_p] * len(resps),

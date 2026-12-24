@@ -18,6 +18,7 @@ generation:
   n_grid: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
   bootstrap_runs: 1000
   vllm_batch_size: 2
+  use_system_prompt: true        # false for system-prompt ablation (empty system prompt)
   max_tokens:
     gsm8k: 500
     math500: 1024
@@ -35,6 +36,7 @@ caution:
   target_layers: 10
   predictor_layers: 10
   arch: simplified            # simplified | full (full mirrors DeBERTa encoder w/ rel_embeddings)
+  use_pos_enc: true           # true | false (sinusoidal PE for arch: simplified)
   pooling: mean               # mean | cls
   embedding: shared_trainable # shared_trainable | shared_frozen | separate
   use_projection: true

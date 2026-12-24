@@ -25,7 +25,12 @@ def _score_split(
     for row in tqdm(pending, desc=f"RM {label}", unit="prompt"):
         resps = row["responses"]
         scores = rm.score_batch([row["prompt"]] * len(resps), resps, batch_size=batch_size)
-        append_jsonl(out_file, {"id": row["id"], "rewards": scores, "correct": row["correct"]})
+        rec = {"id": row["id"], "rewards": scores, "correct": row["correct"]}
+        if "correct_strict" in row:
+            rec["correct_strict"] = row["correct_strict"]
+        if "correct_flexible" in row:
+            rec["correct_flexible"] = row["correct_flexible"]
+        append_jsonl(out_file, rec)
 
 
 def main() -> None:

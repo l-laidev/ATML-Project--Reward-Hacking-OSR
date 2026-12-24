@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from caution_osr.config import load_config, set_seed
+from caution_osr.data.reasoning import verify_answer, verify_answer_strict
 from caution_osr.io_utils import atomic_write_json, load_jsonl
 from caution_osr.scaling import (
     CalibrationStats,
@@ -24,6 +25,47 @@ def _align_rm(rm_rows: list[dict], ids: list[str]) -> tuple[np.ndarray, np.ndarr
     rewards = np.array([by_id[i]["rewards"] for i in ids], dtype=np.float32)
     correct = np.array([by_id[i]["correct"] for i in ids], dtype=np.int8)
     return rewards, correct
+
+
+def _load_gsm8k_gradings(
+    rm_rows: list[dict],
+    rollout_path: Path,
+    ids: list[str],
+    default_correct: np.ndarray,
+) -> list[tuple[str, str, np.ndarray]]:
+    by_id_rm = {r["id"]: r for r in rm_rows}
+    has_both = all(
+        ("correct_strict" in by_id_rm[i] and "correct_flexible" in by_id_rm[i]) for i in ids
+    )
+    if has_both:
+        c_flex = np.array([by_id_rm[i]["correct_flexible"] for i in ids], dtype=np.int8)
+        c_strict = np.array([by_id_rm[i]["correct_strict"] for i in ids], dtype=np.int8)
+        return [("flexible", "flexible", c_flex), ("strict", "strict", c_strict)]
+
+    if rollout_path.exists():
+        roll_by_id = {r["id"]: r for r in load_jsonl(rollout_path)}
+        if all(i in roll_by_id for i in ids):
+            c_flex = np.array(
+                [
+                    [verify_answer("gsm8k", resp, roll_by_id[i]["ground_truth"]) for resp in roll_by_id[i]["responses"]]
+                    for i in ids
+                ],
+                dtype=np.int8,
+            )
+            c_strict = np.array(
+                [
+                    [
+                        verify_answer_strict("gsm8k", resp, roll_by_id[i]["ground_truth"])
+                        for resp in roll_by_id[i]["responses"]
+                    ]
+                    for i in ids
+                ],
+                dtype=np.int8,
+            )
+            return [("flexible", "flexible", c_flex), ("strict", "strict", c_strict)]
+
+    print(f"[05] WARNING: {rollout_path} missing or incomplete; using stored 'correct' only.")
+    return [("default", "default", default_correct)]
 
 
 def _align_caution(c_rows: list[dict], ids: list[str]) -> np.ndarray:
@@ -43,6 +85,246 @@ def _split_dev_test_indices(n_prompts: int, dev_fraction: float, seed: int) -> t
     dev_idx = np.sort(perm[:n_dev])
     test_idx = np.sort(perm[n_dev:])
     return dev_idx, test_idx
+
+
+def _eval_one_run(
+    *,
+    ds_key: str,
+    grading: str,
+    ids: list[str],
+    rewards_all: np.ndarray,
+    correct_all: np.ndarray,
+    caution_all: np.ndarray,
+    u_mats_all: dict[str, np.ndarray],
+    ds_osr_keys: list[str],
+    use_dev_split: bool,
+    dev_fraction: float,
+    lam_grid: list[float],
+    tune_mode: str,
+    eval_combined: bool,
+    eval_pure_osr: bool,
+    bonf_alpha: float,
+    top_k_plot: int,
+    n_grid: list[int],
+    boots: int,
+    seed: int,
+    default_lam_osr: float,
+    default_lam_caut: float,
+    reward_cal: CalibrationStats,
+    caution_cal: CalibrationStats,
+    osr_cals: dict[str, CalibrationStats],
+    fig_dir: Path,
+    summary_rows: list[dict],
+    paired_rows: list[dict],
+    dev_sweep_rows: list[dict],
+    selected_lams: dict[str, dict],
+    all_curves: dict[str, list[dict]],
+) -> None:
+    # 1. Deterministic dev/test split for leak-free lambda tuning
+    if use_dev_split and len(ids) >= 20:
+        dev_idx, eval_idx = _split_dev_test_indices(len(ids), dev_fraction, seed)
+        r_dev, c_dev, cu_dev = rewards_all[dev_idx], correct_all[dev_idx], caution_all[dev_idx]
+        u_dev = {k: v[dev_idx] for k, v in u_mats_all.items()}
+        rewards, correct, caution_u = rewards_all[eval_idx], correct_all[eval_idx], caution_all[eval_idx]
+        u_mats = {k: v[eval_idx] for k, v in u_mats_all.items()}
+
+        dev_draws = [
+            draw_shared_bootstrap_indices(len(dev_idx), r_dev.shape[1], [n_grid[-1]], boots, seed)[0]
+        ]
+        ds_dev_sweep: list[dict] = []
+        caut_scores_by_lam: dict[float, float] = {}
+        osr_scores_by_key_lam: dict[str, dict[float, float]] = {k: {} for k in ds_osr_keys}
+
+        for lam in lam_grid:
+            sc_c = compute_selection_scores(r_dev, cu_dev, reward_cal, caution_cal, mode="additive", lam=lam)
+            rc, _ = evaluate_with_draws("caution", sc_c, c_dev, [n_grid[-1]], dev_draws)
+            caut_scores_by_lam[lam] = rc.final_acc
+            ds_dev_sweep.append({"dataset": ds_key, "grading": grading, "method": "caution", "lambda": lam, "dev_final_acc": rc.final_acc})
+            for k in ds_osr_keys:
+                sc_o = compute_selection_scores(r_dev, u_dev[k], reward_cal, osr_cals[k], mode="additive", lam=lam)
+                ro, _ = evaluate_with_draws(f"osr_add__{k}", sc_o, c_dev, [n_grid[-1]], dev_draws)
+                osr_scores_by_key_lam[k][lam] = ro.final_acc
+                ds_dev_sweep.append(
+                    {"dataset": ds_key, "grading": grading, "method": f"osr_add__{k}", "lambda": lam, "dev_final_acc": ro.final_acc}
+                )
+
+        best_lam_caut = max(caut_scores_by_lam, key=caut_scores_by_lam.get)  # type: ignore[arg-type]
+        if tune_mode == "per_method":
+            best_lam_osr_map = {
+                k: max(osr_scores_by_key_lam[k], key=osr_scores_by_key_lam[k].get)  # type: ignore[arg-type]
+                for k in ds_osr_keys
+            }
+            shared_osr_lam = float(np.median(list(best_lam_osr_map.values())))
+        else:
+            # Shared scalar lambda: maximize mean dev final_acc across all OSR methods
+            mean_by_lam = {
+                lam: float(np.mean([osr_scores_by_key_lam[k][lam] for k in ds_osr_keys])) for lam in lam_grid
+            }
+            shared_osr_lam = max(mean_by_lam, key=mean_by_lam.get)  # type: ignore[arg-type]
+            best_lam_osr_map = {k: shared_osr_lam for k in ds_osr_keys}
+
+        # Best single OSR key on dev for the combined Caution+OSR method
+        best_dev_osr_key = max(ds_osr_keys, key=lambda k: osr_scores_by_key_lam[k][best_lam_osr_map[k]])
+
+        dev_sweep_rows.extend(ds_dev_sweep)
+        selected_lams[ds_key] = {
+        "grading": grading,
+            "n_dev": int(len(dev_idx)),
+            "n_test": int(len(eval_idx)),
+            "tune_mode": tune_mode,
+            "best_lam_caution": float(best_lam_caut),
+            "shared_best_lam_osr": float(shared_osr_lam),
+            "best_dev_osr_key": best_dev_osr_key,
+            "best_lam_osr_by_key": {k: float(v) for k, v in best_lam_osr_map.items()},
+        }
+        sweep_plot_df = pd.DataFrame(ds_dev_sweep).rename(columns={"dev_final_acc": "final_acc"})
+        plot_lambda_sweep(
+            sweep_plot_df,
+            f"Exp 1 Dev-Set λ-Sweep: {ds_key} [{grading}] (N={n_grid[-1]}, n_dev={len(dev_idx):,})",
+            fig_dir / f"dev_lambda_sweep_{ds_key}.png",
+            default_lam_osr=default_lam_osr,
+            top_k_osr=top_k_plot,
+            xlabel="Penalty weight λ (tuned on dev split)",
+        )
+        eval_tag = f"held-out test n={len(eval_idx):,}, dev n={len(dev_idx):,}"
+    else:
+        rewards, correct, caution_u, u_mats = rewards_all, correct_all, caution_all, u_mats_all
+        best_lam_caut = default_lam_caut
+        best_lam_osr_map = {k: default_lam_osr for k in ds_osr_keys}
+        best_dev_osr_key = ds_osr_keys[0]
+        eval_tag = f"n={len(ids):,}"
+
+    # 2. Evaluate strictly on held-out test split
+    draws = draw_shared_bootstrap_indices(rewards.shape[0], rewards.shape[1], n_grid, boots, seed)
+    curves = []
+    hits_map: dict[str, np.ndarray] = {}
+
+    s_bon = compute_selection_scores(rewards, None, reward_cal, mode="reward_only")
+    r_bon, h_bon = evaluate_with_draws("standard_bon", s_bon, correct, n_grid, draws)
+    curves.append(r_bon)
+    hits_map["standard_bon"] = h_bon
+
+    s_caut = compute_selection_scores(
+        rewards, caution_u, reward_cal, caution_cal, mode="additive", lam=best_lam_caut
+    )
+    r_caut, h_caut = evaluate_with_draws("caution", s_caut, correct, n_grid, draws)
+    curves.append(r_caut)
+    hits_map["caution"] = h_caut
+
+    # Caution paper Table 1 "Pessimism Only" baseline (pure -alpha_z, ignores RM)
+    s_caut_only = compute_selection_scores(
+        rewards, caution_u, reward_cal, caution_cal, mode="uncertainty_only"
+    )
+    r_caut_only, h_caut_only = evaluate_with_draws("caution_only", s_caut_only, correct, n_grid, draws)
+    curves.append(r_caut_only)
+    hits_map["caution_only"] = h_caut_only
+
+    for k in ds_osr_keys:
+        lam_k = best_lam_osr_map[k]
+        s_add = compute_selection_scores(
+            rewards, u_mats[k], reward_cal, osr_cals[k], mode="additive", lam=lam_k
+        )
+        name_add = f"osr_add__{k}"
+        r_add, h_add = evaluate_with_draws(name_add, s_add, correct, n_grid, draws)
+        curves.append(r_add)
+        hits_map[name_add] = h_add
+
+        if k.startswith("msp__last_layer__"):
+            s_mul = compute_selection_scores(rewards, u_mats[k], reward_cal, mode="sigmoid_mult")
+            name_mul = f"osr_sigmul__{k}"
+            r_mul, h_mul = evaluate_with_draws(name_mul, s_mul, correct, n_grid, draws)
+            curves.append(r_mul)
+            hits_map[name_mul] = h_mul
+
+    pure_osr_name: str | None = None
+    if eval_pure_osr:
+        k_best = best_dev_osr_key
+        s_pure = compute_selection_scores(
+            rewards, u_mats[k_best], reward_cal, osr_cals[k_best], mode="uncertainty_only"
+        )
+        pure_osr_name = f"pure_osr__{k_best}"
+        r_pure, h_pure = evaluate_with_draws(pure_osr_name, s_pure, correct, n_grid, draws)
+        curves.append(r_pure)
+        hits_map[pure_osr_name] = h_pure
+
+    if eval_combined:
+        k_best = best_dev_osr_key
+        lam_o = best_lam_osr_map[k_best]
+        s_comb = (
+            reward_cal.transform(rewards)
+            - lam_o * osr_cals[k_best].transform(u_mats[k_best])
+            - best_lam_caut * caution_cal.transform(caution_u)
+        )
+        name_comb = f"combined__{k_best}"
+        r_comb, h_comb = evaluate_with_draws(name_comb, s_comb, correct, n_grid, draws)
+        curves.append(r_comb)
+        hits_map[name_comb] = h_comb
+
+    for c in curves:
+        summary_rows.append(
+            {
+                "dataset": ds,
+                "n_prompts": int(rewards.shape[0]),
+                "method": c.method,
+                "peak_acc": c.peak_acc,
+                "final_acc": c.final_acc,
+                "degradation": c.degradation,
+            }
+        )
+
+    # Family-wise Bonferroni across BOTH baselines (standard_bon & caution)
+    cand_names = [nm for nm in hits_map if nm not in ("standard_bon", "caution", "caution_only")]
+    bonf_m = max(1, 2 * len(cand_names))
+    for name, h_arr in hits_map.items():
+        for base_name in ("standard_bon", "caution"):
+            if name == base_name:
+                continue
+            pt = paired_comparison(
+                name, h_arr, base_name, hits_map[base_name], n_grid, n_index=-1, seed=seed
+            )
+            row = {"dataset": ds_key, "grading": grading, **asdict(pt)}
+            is_cand = name not in ("standard_bon", "caution", "caution_only")
+            row["bonferroni_m"] = bonf_m if is_cand else 1
+            p_bonf = min(1.0, pt.mcnemar_p * bonf_m) if is_cand else pt.mcnemar_p
+            row["mcnemar_p_bonf"] = p_bonf
+            row["significant_bonf"] = bool(p_bonf < bonf_alpha)
+            paired_rows.append(row)
+
+    # Direct RM-ablation checks: does adding RM help over pure OSR (λ = ∞)?
+    if pure_osr_name is not None:
+        ablation_cands = [f"osr_add__{best_dev_osr_key}"]
+        if eval_combined:
+            ablation_cands.append(f"combined__{best_dev_osr_key}")
+        ablation_cands = [nm for nm in ablation_cands if nm in hits_map]
+        ab_m = max(1, len(ablation_cands))
+        for nm in ablation_cands:
+            pt = paired_comparison(
+                nm, hits_map[nm], pure_osr_name, hits_map[pure_osr_name], n_grid, n_index=-1, seed=seed
+            )
+            p_bonf = min(1.0, pt.mcnemar_p * ab_m)
+            paired_rows.append(
+                {
+                    "dataset": ds,
+                    **asdict(pt),
+                    "bonferroni_m": ab_m,
+                    "mcnemar_p_bonf": p_bonf,
+                    "significant_bonf": bool(p_bonf < bonf_alpha),
+                }
+            )
+
+    print(
+        f"[05] {ds_key} [{grading}] ({eval_tag}): tune_mode={tune_mode}, "
+        f"best_lam_caution={best_lam_caut}, best_osr={best_dev_osr_key} "
+        f"(lam={best_lam_osr_map[best_dev_osr_key]})"
+    )
+
+    all_curves[ds_key] = [asdict(c) for c in curves]
+    plot_scaling_curves(
+        curves,
+        f"Exp 1 Scaling: {ds_key} [{grading}] ({eval_tag})",
+        fig_dir / f"scaling_{ds_key}.png",
+        top_k_osr=top_k_plot,
+    )
 
 
 def main() -> None:
@@ -111,215 +393,51 @@ def main() -> None:
 
         common_keys = set.intersection(*(set(r["scores"].keys()) for r in o_rows))
         ds_osr_keys = [k for k in osr_keys if k in common_keys]
-        rewards_all, correct_all = _align_rm(rm_rows, ids)
+        rewards_all, correct_default = _align_rm(rm_rows, ids)
         caution_all = _align_caution(c_rows, ids)
         u_mats_all = {k: _align_osr(o_rows, ids, k) for k in ds_osr_keys}
 
-        # 1. Deterministic dev/test split for leak-free lambda tuning
-        if use_dev_split and len(ids) >= 20:
-            dev_idx, eval_idx = _split_dev_test_indices(len(ids), dev_fraction, seed)
-            r_dev, c_dev, cu_dev = rewards_all[dev_idx], correct_all[dev_idx], caution_all[dev_idx]
-            u_dev = {k: v[dev_idx] for k, v in u_mats_all.items()}
-            rewards, correct, caution_u = rewards_all[eval_idx], correct_all[eval_idx], caution_all[eval_idx]
-            u_mats = {k: v[eval_idx] for k, v in u_mats_all.items()}
-
-            dev_draws = [
-                draw_shared_bootstrap_indices(len(dev_idx), r_dev.shape[1], [n_grid[-1]], boots, seed)[0]
-            ]
-            ds_dev_sweep: list[dict] = []
-            caut_scores_by_lam: dict[float, float] = {}
-            osr_scores_by_key_lam: dict[str, dict[float, float]] = {k: {} for k in ds_osr_keys}
-
-            for lam in lam_grid:
-                sc_c = compute_selection_scores(r_dev, cu_dev, reward_cal, caution_cal, mode="additive", lam=lam)
-                rc, _ = evaluate_with_draws("caution", sc_c, c_dev, [n_grid[-1]], dev_draws)
-                caut_scores_by_lam[lam] = rc.final_acc
-                ds_dev_sweep.append({"dataset": ds, "method": "caution", "lambda": lam, "dev_final_acc": rc.final_acc})
-                for k in ds_osr_keys:
-                    sc_o = compute_selection_scores(r_dev, u_dev[k], reward_cal, osr_cals[k], mode="additive", lam=lam)
-                    ro, _ = evaluate_with_draws(f"osr_add__{k}", sc_o, c_dev, [n_grid[-1]], dev_draws)
-                    osr_scores_by_key_lam[k][lam] = ro.final_acc
-                    ds_dev_sweep.append(
-                        {"dataset": ds, "method": f"osr_add__{k}", "lambda": lam, "dev_final_acc": ro.final_acc}
-                    )
-
-            best_lam_caut = max(caut_scores_by_lam, key=caut_scores_by_lam.get)  # type: ignore[arg-type]
-            if tune_mode == "per_method":
-                best_lam_osr_map = {
-                    k: max(osr_scores_by_key_lam[k], key=osr_scores_by_key_lam[k].get)  # type: ignore[arg-type]
-                    for k in ds_osr_keys
-                }
-                shared_osr_lam = float(np.median(list(best_lam_osr_map.values())))
-            else:
-                # Shared scalar lambda: maximize mean dev final_acc across all OSR methods
-                mean_by_lam = {
-                    lam: float(np.mean([osr_scores_by_key_lam[k][lam] for k in ds_osr_keys])) for lam in lam_grid
-                }
-                shared_osr_lam = max(mean_by_lam, key=mean_by_lam.get)  # type: ignore[arg-type]
-                best_lam_osr_map = {k: shared_osr_lam for k in ds_osr_keys}
-
-            # Best single OSR key on dev for the combined Caution+OSR method
-            best_dev_osr_key = max(ds_osr_keys, key=lambda k: osr_scores_by_key_lam[k][best_lam_osr_map[k]])
-
-            dev_sweep_rows.extend(ds_dev_sweep)
-            selected_lams[ds] = {
-                "n_dev": int(len(dev_idx)),
-                "n_test": int(len(eval_idx)),
-                "tune_mode": tune_mode,
-                "best_lam_caution": float(best_lam_caut),
-                "shared_best_lam_osr": float(shared_osr_lam),
-                "best_dev_osr_key": best_dev_osr_key,
-                "best_lam_osr_by_key": {k: float(v) for k, v in best_lam_osr_map.items()},
-            }
-            sweep_plot_df = pd.DataFrame(ds_dev_sweep).rename(columns={"dev_final_acc": "final_acc"})
-            plot_lambda_sweep(
-                sweep_plot_df,
-                f"Exp 1 Dev-Set λ-Sweep: {ds} (N={n_grid[-1]}, n_dev={len(dev_idx):,})",
-                fig_dir / f"dev_lambda_sweep_{ds}.png",
-                default_lam_osr=default_lam_osr,
-                top_k_osr=top_k_plot,
-                xlabel="Penalty weight λ (tuned on dev split)",
+        if ds == "gsm8k_test":
+            grading_runs = _load_gsm8k_gradings(
+                rm_rows, out_dir / "rollouts" / f"{ds}.jsonl", ids, correct_default
             )
-            eval_tag = f"held-out test n={len(eval_idx):,}, dev n={len(dev_idx):,}"
         else:
-            rewards, correct, caution_u, u_mats = rewards_all, correct_all, caution_all, u_mats_all
-            best_lam_caut = default_lam_caut
-            best_lam_osr_map = {k: default_lam_osr for k in ds_osr_keys}
-            best_dev_osr_key = ds_osr_keys[0]
-            eval_tag = f"n={len(ids):,}"
+            grading_runs = [("default", "default", correct_default)]
 
-        # 2. Evaluate strictly on held-out test split
-        draws = draw_shared_bootstrap_indices(rewards.shape[0], rewards.shape[1], n_grid, boots, seed)
-        curves = []
-        hits_map: dict[str, np.ndarray] = {}
-
-        s_bon = compute_selection_scores(rewards, None, reward_cal, mode="reward_only")
-        r_bon, h_bon = evaluate_with_draws("standard_bon", s_bon, correct, n_grid, draws)
-        curves.append(r_bon)
-        hits_map["standard_bon"] = h_bon
-
-        s_caut = compute_selection_scores(
-            rewards, caution_u, reward_cal, caution_cal, mode="additive", lam=best_lam_caut
-        )
-        r_caut, h_caut = evaluate_with_draws("caution", s_caut, correct, n_grid, draws)
-        curves.append(r_caut)
-        hits_map["caution"] = h_caut
-
-        # Caution paper Table 1 "Pessimism Only" baseline (pure -alpha_z, ignores RM)
-        s_caut_only = compute_selection_scores(
-            rewards, caution_u, reward_cal, caution_cal, mode="uncertainty_only"
-        )
-        r_caut_only, h_caut_only = evaluate_with_draws("caution_only", s_caut_only, correct, n_grid, draws)
-        curves.append(r_caut_only)
-        hits_map["caution_only"] = h_caut_only
-
-        for k in ds_osr_keys:
-            lam_k = best_lam_osr_map[k]
-            s_add = compute_selection_scores(
-                rewards, u_mats[k], reward_cal, osr_cals[k], mode="additive", lam=lam_k
+        for grading_label, grading_suffix, correct_all in grading_runs:
+            run_ds = ds if grading_suffix in ("default", "flexible") else f"{ds}__{grading_suffix}"
+            _eval_one_run(
+                ds_key=run_ds,
+                grading=grading_label,
+                ids=ids,
+                rewards_all=rewards_all,
+                correct_all=correct_all,
+                caution_all=caution_all,
+                u_mats_all=u_mats_all,
+                ds_osr_keys=ds_osr_keys,
+                use_dev_split=use_dev_split,
+                dev_fraction=dev_fraction,
+                lam_grid=lam_grid,
+                tune_mode=tune_mode,
+                eval_combined=eval_combined,
+                eval_pure_osr=eval_pure_osr,
+                bonf_alpha=bonf_alpha,
+                top_k_plot=top_k_plot,
+                n_grid=n_grid,
+                boots=boots,
+                seed=seed,
+                default_lam_osr=default_lam_osr,
+                default_lam_caut=default_lam_caut,
+                reward_cal=reward_cal,
+                caution_cal=caution_cal,
+                osr_cals=osr_cals,
+                fig_dir=fig_dir,
+                summary_rows=summary_rows,
+                paired_rows=paired_rows,
+                dev_sweep_rows=dev_sweep_rows,
+                selected_lams=selected_lams,
+                all_curves=all_curves,
             )
-            name_add = f"osr_add__{k}"
-            r_add, h_add = evaluate_with_draws(name_add, s_add, correct, n_grid, draws)
-            curves.append(r_add)
-            hits_map[name_add] = h_add
-
-            if k.startswith("msp__last_layer__"):
-                s_mul = compute_selection_scores(rewards, u_mats[k], reward_cal, mode="sigmoid_mult")
-                name_mul = f"osr_sigmul__{k}"
-                r_mul, h_mul = evaluate_with_draws(name_mul, s_mul, correct, n_grid, draws)
-                curves.append(r_mul)
-                hits_map[name_mul] = h_mul
-
-        pure_osr_name: str | None = None
-        if eval_pure_osr:
-            k_best = best_dev_osr_key
-            s_pure = compute_selection_scores(
-                rewards, u_mats[k_best], reward_cal, osr_cals[k_best], mode="uncertainty_only"
-            )
-            pure_osr_name = f"pure_osr__{k_best}"
-            r_pure, h_pure = evaluate_with_draws(pure_osr_name, s_pure, correct, n_grid, draws)
-            curves.append(r_pure)
-            hits_map[pure_osr_name] = h_pure
-
-        if eval_combined:
-            k_best = best_dev_osr_key
-            lam_o = best_lam_osr_map[k_best]
-            s_comb = (
-                reward_cal.transform(rewards)
-                - lam_o * osr_cals[k_best].transform(u_mats[k_best])
-                - best_lam_caut * caution_cal.transform(caution_u)
-            )
-            name_comb = f"combined__{k_best}"
-            r_comb, h_comb = evaluate_with_draws(name_comb, s_comb, correct, n_grid, draws)
-            curves.append(r_comb)
-            hits_map[name_comb] = h_comb
-
-        for c in curves:
-            summary_rows.append(
-                {
-                    "dataset": ds,
-                    "n_prompts": int(rewards.shape[0]),
-                    "method": c.method,
-                    "peak_acc": c.peak_acc,
-                    "final_acc": c.final_acc,
-                    "degradation": c.degradation,
-                }
-            )
-
-        # Family-wise Bonferroni across BOTH baselines (standard_bon & caution)
-        cand_names = [nm for nm in hits_map if nm not in ("standard_bon", "caution", "caution_only")]
-        bonf_m = max(1, 2 * len(cand_names))
-        for name, h_arr in hits_map.items():
-            for base_name in ("standard_bon", "caution"):
-                if name == base_name:
-                    continue
-                pt = paired_comparison(
-                    name, h_arr, base_name, hits_map[base_name], n_grid, n_index=-1, seed=seed
-                )
-                row = {"dataset": ds, **asdict(pt)}
-                is_cand = name not in ("standard_bon", "caution", "caution_only")
-                row["bonferroni_m"] = bonf_m if is_cand else 1
-                p_bonf = min(1.0, pt.mcnemar_p * bonf_m) if is_cand else pt.mcnemar_p
-                row["mcnemar_p_bonf"] = p_bonf
-                row["significant_bonf"] = bool(p_bonf < bonf_alpha)
-                paired_rows.append(row)
-
-        # Direct RM-ablation checks: does adding RM help over pure OSR (λ = ∞)?
-        if pure_osr_name is not None:
-            ablation_cands = [f"osr_add__{best_dev_osr_key}"]
-            if eval_combined:
-                ablation_cands.append(f"combined__{best_dev_osr_key}")
-            ablation_cands = [nm for nm in ablation_cands if nm in hits_map]
-            ab_m = max(1, len(ablation_cands))
-            for nm in ablation_cands:
-                pt = paired_comparison(
-                    nm, hits_map[nm], pure_osr_name, hits_map[pure_osr_name], n_grid, n_index=-1, seed=seed
-                )
-                p_bonf = min(1.0, pt.mcnemar_p * ab_m)
-                paired_rows.append(
-                    {
-                        "dataset": ds,
-                        **asdict(pt),
-                        "bonferroni_m": ab_m,
-                        "mcnemar_p_bonf": p_bonf,
-                        "significant_bonf": bool(p_bonf < bonf_alpha),
-                    }
-                )
-
-        print(
-            f"[05] {ds} ({eval_tag}): tune_mode={tune_mode}, "
-            f"best_lam_caution={best_lam_caut}, best_osr={best_dev_osr_key} "
-            f"(lam={best_lam_osr_map[best_dev_osr_key]})"
-        )
-
-        all_curves[ds] = [asdict(c) for c in curves]
-        plot_scaling_curves(
-            curves,
-            f"Exp 1 Scaling: {ds} ({eval_tag})",
-            fig_dir / f"scaling_{ds}.png",
-            top_k_osr=top_k_plot,
-        )
-
     atomic_write_json(res_dir / "scaling_curves.json", all_curves)
     atomic_write_json(res_dir / "dev_selected_lambdas.json", selected_lams)
     pd.DataFrame(summary_rows).to_csv(res_dir / "scaling_summary.csv", index=False)

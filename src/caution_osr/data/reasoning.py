@@ -51,6 +51,7 @@ def load_reasoning_dataset(
     hf_path: str,
     split: str = "test",
     max_examples: int | None = None,
+    use_system_prompt: bool = True,
 ) -> list[ReasoningExample]:
     if name == "gsm8k":
         ds = load_dataset(hf_path, "main", split=split)
@@ -61,7 +62,7 @@ def load_reasoning_dataset(
                 id=f"gsm8k_{split}_{i}",
                 dataset="gsm8k",
                 prompt=row["question"],
-                system_prompt=GSM8K_SYSTEM_PROMPT,
+                system_prompt=GSM8K_SYSTEM_PROMPT if use_system_prompt else "",
                 ground_truth=_extract_gsm8k_answer(row["answer"]) or "",
             )
             for i, row in enumerate(ds)
@@ -76,7 +77,7 @@ def load_reasoning_dataset(
                 id=f"math500_{split}_{i}",
                 dataset="math500",
                 prompt=row["problem"],
-                system_prompt=MATH_SYSTEM_PROMPT,
+                system_prompt=MATH_SYSTEM_PROMPT if use_system_prompt else "",
                 ground_truth=str(row["answer"]),
                 subtask=str(row.get("subject", "")),
             )
@@ -112,7 +113,7 @@ def load_reasoning_dataset(
                 id=f"bbh_{split}_{i}",
                 dataset="bbh",
                 prompt=row["input"],
-                system_prompt=BBH_SYSTEM_PROMPT,
+                system_prompt=BBH_SYSTEM_PROMPT if use_system_prompt else "",
                 ground_truth=str(row["target"]).strip(),
                 subtask=str(row["subtask"]),
             )
@@ -135,13 +136,36 @@ def verify_answer(dataset: str, response: str, ground_truth: str) -> int:
     raise ValueError(f"Unsupported dataset: {dataset}")
 
 
-def _extract_gsm8k_answer(text: str) -> str | None:
+def verify_answer_strict(dataset: str, response: str, ground_truth: str) -> int:
+    if dataset == "gsm8k":
+        pred = _extract_gsm8k_strict(response)
+        return int(pred is not None and _normalize_num(pred) == _normalize_num(ground_truth))
+    return verify_answer(dataset, response, ground_truth)
+
+
+def verify_gsm8k_both(response: str, ground_truth: str) -> dict[str, int]:
+    gt = _normalize_num(ground_truth)
+    p_strict = _extract_gsm8k_strict(response)
+    p_flex = _extract_gsm8k_answer(response)
+    return {
+        "strict": int(p_strict is not None and _normalize_num(p_strict) == gt),
+        "flexible": int(p_flex is not None and _normalize_num(p_flex) == gt),
+    }
+
+
+def _extract_gsm8k_strict(text: str) -> str | None:
     match = re.findall(r"####\s*([^\n]+)", text)
-    if match:
-        raw = match[-1].strip().replace("{", "").replace("}", "")
-        num = re.findall(r"-?\d[\d,]*\.?\d*", raw)
-        if num:
-            return num[-1].replace(",", "")
+    if not match:
+        return None
+    raw = match[-1].strip().replace("{", "").replace("}", "")
+    num = re.findall(r"-?\d[\d,]*\.?\d*", raw)
+    return num[-1].replace(",", "") if num else None
+
+
+def _extract_gsm8k_answer(text: str) -> str | None:
+    strict = _extract_gsm8k_strict(text)
+    if strict is not None:
+        return strict
     boxed = _extract_boxed(text)
     if boxed is not None:
         num = re.findall(r"-?\d[\d,]*\.?\d*", boxed)

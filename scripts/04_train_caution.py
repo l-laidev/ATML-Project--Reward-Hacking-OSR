@@ -60,6 +60,7 @@ def main() -> None:
         max_length=int(cfg["models"].get("rm_max_length", 2048)),
     )
     pooling = str(c_cfg.get("pooling", "mean"))
+    use_pos_enc = bool(c_cfg.get("use_pos_enc", True))
     target = TargetNetwork(rm.model, num_layers=c_cfg["target_layers"], pooling=pooling)
     predictor = PredictorNetwork(
         rm.model,
@@ -68,6 +69,7 @@ def main() -> None:
         embedding=c_cfg["embedding"],
         use_projection=c_cfg["use_projection"],
         pooling=pooling,
+        use_pos_enc=use_pos_enc,
     )
 
     losses = train_caution_resumable(

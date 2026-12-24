@@ -1,0 +1,6 @@
+base_config: configs/smaller_scale.yaml
+output_dir: outputs_caution_no_pos_enc
+
+caution:
+  arch: simplified
+  use_pos_enc: false

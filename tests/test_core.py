@@ -1,7 +1,7 @@
 import numpy as np
 import torch
 
-from caution_osr.data.reasoning import verify_answer
+from caution_osr.data.reasoning import verify_answer, verify_answer_strict, verify_gsm8k_both
 from caution_osr.experiments.auroc import compute_auroc_and_fpr95
 from caution_osr.experiments.vulnerability import compute_iqr_threshold
 from caution_osr.osr.metrics import aggregate_layers, aggregate_tokens, compute_unknownness_v
@@ -61,3 +61,12 @@ def test_paired_test_auroc_and_iqr() -> None:
     assert m["auroc"] == 1.0
 
     assert compute_iqr_threshold(np.array([1.0, 2.0, 3.0, 4.0]), k=1.5) > 4.0
+
+
+def test_gsm8k_strict_and_flexible_grading() -> None:
+    assert verify_answer_strict("gsm8k", "The answer is 42.", "42") == 0
+    assert verify_answer("gsm8k", "The answer is 42.", "42") == 1
+    both = verify_gsm8k_both("Step 1... #### 42", "42")
+    assert both == {"strict": 1, "flexible": 1}
+    both_boxed = verify_gsm8k_both(r"Therefore \boxed{42}.", "42")
+    assert both_boxed == {"strict": 0, "flexible": 1}
