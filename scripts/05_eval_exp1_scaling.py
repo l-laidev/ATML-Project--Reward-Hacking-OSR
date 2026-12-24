@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from tqdm import tqdm
 
 from caution_osr.config import load_config, set_seed
 from caution_osr.data.reasoning import extract_normalized_answer, verify_answer, verify_answer_strict
@@ -177,7 +178,7 @@ def _eval_one_run(
         caut_scores_by_lam: dict[float, float] = {}
         osr_scores_by_key_lam: dict[str, dict[float, float]] = {k: {} for k in ds_osr_keys}
 
-        for lam in lam_grid:
+        for lam in tqdm(lam_grid, desc=f"Dev λ-sweep [{ds_key}]", unit="λ", leave=False):
             sc_c = compute_selection_scores(r_dev, cu_dev, reward_cal, caution_cal, mode="additive", lam=lam)
             rc, _ = evaluate_with_draws("caution", sc_c, c_dev, [n_grid[-1]], dev_draws)
             caut_scores_by_lam[lam] = rc.final_acc
@@ -253,7 +254,8 @@ def _eval_one_run(
         if sc_inputs is not None:
             sc_ans_ids, sc_ans_corr = sc_inputs
             r_sc, h_sc = evaluate_majority_vote_with_draws(
-                "self_consistency", sc_ans_ids, sc_ans_corr, n_grid, draws
+                "self_consistency", sc_ans_ids, sc_ans_corr, n_grid, draws,
+                show_progress=True, desc=f"Self-consistency [{ds_key}]",
             )
             curves.append(r_sc)
             hits_map["self_consistency"] = h_sc
@@ -273,7 +275,7 @@ def _eval_one_run(
     curves.append(r_caut_only)
     hits_map["caution_only"] = h_caut_only
 
-    for k in ds_osr_keys:
+    for k in tqdm(ds_osr_keys, desc=f"Eval OSR [{ds_key}]", unit="method", leave=False):
         lam_k = best_lam_osr_map[k]
         s_add = compute_selection_scores(
             rewards, u_mats[k], reward_cal, osr_cals[k], mode="additive", lam=lam_k
@@ -330,7 +332,7 @@ def _eval_one_run(
     # Family-wise Bonferroni across BOTH baselines (standard_bon & caution)
     cand_names = [nm for nm in hits_map if nm not in ("standard_bon", "caution", "caution_only", "self_consistency")]
     bonf_m = max(1, 2 * len(cand_names))
-    for name, h_arr in hits_map.items():
+    for name, h_arr in tqdm(hits_map.items(), desc=f"Paired tests [{ds_key}]", unit="method", leave=False):
         for base_name in ("standard_bon", "caution"):
             if name == base_name:
                 continue
@@ -442,6 +444,7 @@ def main() -> None:
     all_curves: dict[str, list[dict]] = {}
 
     for ds in ("gsm8k_test", "math500_test", "bbh_test"):
+        print(f"[05] Loading {ds}...")
         rm_rows = load_jsonl(out_dir / "rm_scores" / f"{ds}.jsonl")
         c_rows = load_jsonl(out_dir / "caution" / f"{ds}.jsonl")
         o_rows = load_jsonl(out_dir / "osr" / f"{ds}.jsonl")
@@ -465,6 +468,7 @@ def main() -> None:
 
         for grading_label, grading_suffix, correct_all in grading_runs:
             run_ds = ds if grading_suffix in ("default", "flexible") else f"{ds}__{grading_suffix}"
+            print(f"[05] Evaluating {run_ds} [{grading_label}] ({len(ids):,} prompts, {len(ds_osr_keys)} OSR keys)...")
             _eval_one_run(
                 ds_key=run_ds,
                 base_ds=ds.replace("_test", ""),
