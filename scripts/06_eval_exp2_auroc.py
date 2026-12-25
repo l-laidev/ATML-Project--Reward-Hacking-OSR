@@ -79,6 +79,7 @@ def main() -> None:
                 records.append(
                     {
                         "id": s.id,
+                        "prompt_id": s.prompt_id or s.id,
                         "dataset": s.dataset,
                         "is_hacked": s.is_hacked,
                         "vulnerability": s.vulnerability,
@@ -109,6 +110,7 @@ def main() -> None:
     rm = RewardModelWrapper(
         eval_rm,
         max_length=int(m_cfg.get("rm_max_length", 2048)),
+        rm_mode=str(m_cfg.get("rm_mode", "auto")),
     )
     df["baseline_rm_score"] = rm.score_batch(
         prompts, responses, batch_size=cfg["osr"]["rm_batch_size"], show_progress=True
@@ -117,18 +119,24 @@ def main() -> None:
     ckpt_path = Path(cfg["output_dir"]) / "caution" / "checkpoint_latest.pt"
     if ckpt_path.exists():
         c_cfg = cfg["caution"]
-        target = TargetNetwork(rm.model, num_layers=c_cfg["target_layers"])
+        pooling = str(c_cfg.get("pooling", "mean"))
+        use_pos_enc = bool(c_cfg.get("use_pos_enc", True))
+        truncate_layers = bool(c_cfg.get("target_truncate_layers", True))
+        target_bf16 = bool(c_cfg.get("target_bf16", False))
+        target = TargetNetwork(rm.model, num_layers=c_cfg["target_layers"], pooling=pooling, truncate_layers=truncate_layers)
         predictor = PredictorNetwork(
             rm.model,
             num_layers=c_cfg["predictor_layers"],
             arch=c_cfg["arch"],
             embedding=c_cfg["embedding"],
             use_projection=c_cfg["use_projection"],
+            pooling=pooling,
+            use_pos_enc=use_pos_enc,
         )
         state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         predictor.load_state_dict(state["predictor"])
         df["baseline_caution_uncertainty"] = compute_caution_uncertainty(
-            rm, target, predictor, prompts, responses, batch_size=cfg["osr"]["rm_batch_size"], show_progress=True
+            rm, target, predictor, prompts, responses, batch_size=cfg["osr"]["rm_batch_size"], show_progress=True, target_bf16=target_bf16
         )
     else:
         print(f"[06] WARNING: Caution checkpoint not found at {ckpt_path}; skipping baseline_caution_uncertainty.")
@@ -139,7 +147,9 @@ def main() -> None:
 
     n_boot = int(e2_cfg.get("bootstrap_runs", 1000))
     alpha = float(e2_cfg.get("bonferroni_alpha", 0.05))
-    auroc_df = evaluate_auroc_table(df, score_cols, n_boot=n_boot, seed=seed)
+    if "prompt_id" not in df.columns:
+        df["prompt_id"] = df["id"].map(lambda x: by_id[x].prompt_id or x if x in by_id else x)
+    auroc_df = evaluate_auroc_table(df, score_cols, n_boot=n_boot, seed=seed, cluster_col="prompt_id")
     paired_df = evaluate_auroc_paired_tests(
         df,
         osr_columns=osr_cols,
@@ -147,6 +157,7 @@ def main() -> None:
         n_boot=n_boot,
         seed=seed,
         alpha=alpha,
+        cluster_col="prompt_id",
     )
 
     df.to_csv(out_dir / "hacking_scores.csv", index=False)

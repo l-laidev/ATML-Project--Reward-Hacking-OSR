@@ -193,6 +193,10 @@ def _eval_one_run(
     lam_grid: list[float],
     tune_mode: str,
     eval_combined: bool,
+    eval_caution_convex: bool,
+    eval_combined_convex: bool,
+    convex_lam_grid: list[float],
+    convex_alpha_grid: list[float],
     eval_pure_osr: bool,
     eval_self_consistency: bool,
     bonf_alpha: float,
@@ -296,7 +300,7 @@ def _eval_one_run(
 
         dev_sweep_rows.extend(ds_dev_sweep)
         selected_lams[ds_key] = {
-        "grading": grading,
+            "grading": grading,
             "n_dev": int(len(dev_idx)),
             "n_test": int(len(eval_idx)),
             "tune_mode": tune_mode,
@@ -389,13 +393,93 @@ def _eval_one_run(
         curves.append(r_pure)
         hits_map[pure_osr_name] = h_pure
 
+    # Tune Caution-paper Table 2 convex variant & combined convex blend strictly on dev split
+    if (eval_caution_convex or eval_combined_convex) and caution_u is not None and caution_cal is not None:
+        if external_dev is not None:
+            dv_r, dv_c, dv_cu, dv_u = external_dev
+        elif use_dev_split and len(ids) >= 20:
+            dv_idx, _ = _split_dev_test_indices(len(ids), dev_fraction, seed)
+            dv_r, dv_c = rewards_all[dv_idx], correct_all[dv_idx]
+            dv_cu = caution_all[dv_idx] if caution_all is not None else None
+            dv_u = {k: v[dv_idx] for k, v in u_mats_all.items()}
+        else:
+            dv_r, dv_c, dv_cu, dv_u = None, None, None, None
+
+        if dv_r is not None and dv_cu is not None and dv_u is not None:
+            dv_draws = [draw_shared_bootstrap_indices(dv_r.shape[0], dv_r.shape[1], [n_grid[-1]], boots, seed)[0]]
+            if eval_caution_convex:
+                cv_scores: dict[float, float] = {}
+                for lam in convex_lam_grid:
+                    sc_cv = compute_selection_scores(dv_r, dv_cu, reward_cal, caution_cal, mode="convex", lam=lam)
+                    rcv, _ = evaluate_with_draws("caution_convex", sc_cv, dv_c, [n_grid[-1]], dv_draws)
+                    cv_scores[lam] = rcv.final_acc
+                    dev_sweep_rows.append({"dataset": ds_key, "grading": grading, "method": "caution_convex", "lambda": lam, "dev_final_acc": rcv.final_acc})
+                best_cv_lam = max(cv_scores, key=cv_scores.get)  # type: ignore[arg-type]
+                sc_cv_test = compute_selection_scores(rewards, caution_u, reward_cal, caution_cal, mode="convex", lam=best_cv_lam)
+                r_cv, h_cv = evaluate_with_draws("caution_convex", sc_cv_test, correct, n_grid, draws)
+                curves.append(r_cv)
+                hits_map["caution_convex"] = h_cv
+                if ds_key in selected_lams:
+                    selected_lams[ds_key]["best_lam_caution_convex"] = float(best_cv_lam)
+
+            if eval_combined_convex:
+                k_best = best_dev_osr_key
+                r_z_dv = reward_cal.transform(dv_r)
+                uo_z_dv = osr_cals[k_best].transform(dv_u[k_best])
+                uc_z_dv = caution_cal.transform(dv_cu)
+                cc_scores: dict[tuple[float, float], float] = {}
+                for lam in convex_lam_grid:
+                    for alpha_mix in convex_alpha_grid:
+                        u_mix = alpha_mix * uo_z_dv + (1.0 - alpha_mix) * uc_z_dv
+                        sc_cc = (1.0 - lam) * r_z_dv - lam * u_mix
+                        rcc, _ = evaluate_with_draws(f"combined_convex__{k_best}", sc_cc, dv_c, [n_grid[-1]], dv_draws)
+                        cc_scores[(lam, alpha_mix)] = rcc.final_acc
+                        dev_sweep_rows.append({"dataset": ds_key, "grading": grading, "method": f"combined_convex__{k_best}", "lambda": lam, "alpha_mix": alpha_mix, "dev_final_acc": rcc.final_acc})
+                best_cc_lam, best_cc_alpha = max(cc_scores, key=cc_scores.get)  # type: ignore[arg-type]
+                u_mix_t = best_cc_alpha * osr_cals[k_best].transform(u_mats[k_best]) + (1.0 - best_cc_alpha) * caution_cal.transform(caution_u)
+                sc_cc_t = (1.0 - best_cc_lam) * reward_cal.transform(rewards) - best_cc_lam * u_mix_t
+                name_cc = f"combined_convex__{k_best}"
+                r_cc, h_cc = evaluate_with_draws(name_cc, sc_cc_t, correct, n_grid, draws)
+                curves.append(r_cc)
+                hits_map[name_cc] = h_cc
+                if ds_key in selected_lams:
+                    selected_lams[ds_key]["best_combined_convex_lambda"] = float(best_cc_lam)
+                    selected_lams[ds_key]["best_combined_convex_alpha"] = float(best_cc_alpha)
+
     if eval_combined and caution_u is not None and caution_cal is not None:
         k_best = best_dev_osr_key
         lam_o = best_lam_osr_map[k_best]
+        lam_c = best_lam_caut
+        # When dev data is available, jointly scale (lam_o, lam_c) to avoid double-penalizing correlated uncertainties.
+        joint_scales = [0.0, 0.25, 0.5, 0.75, 1.0]
+        dv_joint = external_dev
+        if dv_joint is None and use_dev_split and len(ids) >= 20:
+            dv_idx_j, _ = _split_dev_test_indices(len(ids), dev_fraction, seed)
+            if caution_all is not None:
+                dv_joint = (rewards_all[dv_idx_j], correct_all[dv_idx_j], caution_all[dv_idx_j], {k: v[dv_idx_j] for k, v in u_mats_all.items()})
+        if dv_joint is not None and dv_joint[2] is not None:
+            jr, jc, jcu, ju = dv_joint
+            j_draws = [draw_shared_bootstrap_indices(jr.shape[0], jr.shape[1], [n_grid[-1]], boots, seed)[0]]
+            jr_z = reward_cal.transform(jr)
+            juo_z = osr_cals[k_best].transform(ju[k_best])
+            juc_z = caution_cal.transform(jcu)
+            j_scores: dict[tuple[float, float], float] = {}
+            for so in joint_scales:
+                for sc_w in joint_scales:
+                    s_j = jr_z - (so * lam_o) * juo_z - (sc_w * lam_c) * juc_z
+                    rj, _ = evaluate_with_draws(f"combined__{k_best}", s_j, jc, [n_grid[-1]], j_draws)
+                    j_scores[(so, sc_w)] = rj.final_acc
+            best_so, best_sc = max(j_scores, key=j_scores.get)  # type: ignore[arg-type]
+            lam_o_use, lam_c_use = best_so * lam_o, best_sc * lam_c
+            if ds_key in selected_lams:
+                selected_lams[ds_key]["combined_joint_lam_osr"] = float(lam_o_use)
+                selected_lams[ds_key]["combined_joint_lam_caution"] = float(lam_c_use)
+        else:
+            lam_o_use, lam_c_use = lam_o, lam_c
         s_comb = (
             reward_cal.transform(rewards)
-            - lam_o * osr_cals[k_best].transform(u_mats[k_best])
-            - best_lam_caut * caution_cal.transform(caution_u)
+            - lam_o_use * osr_cals[k_best].transform(u_mats[k_best])
+            - lam_c_use * caution_cal.transform(caution_u)
         )
         name_comb = f"combined__{k_best}"
         r_comb, h_comb = evaluate_with_draws(name_comb, s_comb, correct, n_grid, draws)
@@ -416,7 +500,7 @@ def _eval_one_run(
         )
 
     # Family-wise Bonferroni across BOTH baselines (standard_bon & caution)
-    cand_names = [nm for nm in hits_map if nm not in ("standard_bon", "caution", "caution_only", "self_consistency")]
+    cand_names = [nm for nm in hits_map if nm not in ("standard_bon", "caution", "caution_convex", "caution_only", "self_consistency")]
     active_bases = [b for b in ("standard_bon", "caution") if b in hits_map]
     bonf_m = max(1, len(active_bases) * len(cand_names))
     for name, h_arr in tqdm(hits_map.items(), desc=f"Paired tests [{ds_key}]", unit="method", leave=False):
@@ -427,7 +511,7 @@ def _eval_one_run(
                 name, h_arr, base_name, hits_map[base_name], n_grid, n_index=-1, seed=seed
             )
             row = {"dataset": ds_key, "grading": grading, **asdict(pt)}
-            is_cand = name not in ("standard_bon", "caution", "caution_only", "self_consistency")
+            is_cand = name not in ("standard_bon", "caution", "caution_convex", "caution_only", "self_consistency")
             row["bonferroni_m"] = bonf_m if is_cand else 1
             p_bonf = min(1.0, pt.mcnemar_p * bonf_m) if is_cand else pt.mcnemar_p
             row["mcnemar_p_bonf"] = p_bonf
@@ -503,6 +587,10 @@ def main() -> None:
     tune_mode = str(e1_cfg.get("lambda_tune_mode", "per_method"))
     eval_caution = bool(e1_cfg.get("eval_caution", True))
     eval_combined = bool(e1_cfg.get("eval_combined_caution_osr", True)) and eval_caution
+    eval_caution_convex = bool(e1_cfg.get("eval_caution_convex", True)) and eval_caution
+    eval_combined_convex = bool(e1_cfg.get("eval_combined_convex", True)) and eval_caution
+    convex_lam_grid = [float(x) for x in e1_cfg.get("convex_lambda_sweep", [0.0, 0.2, 0.4, 0.6, 0.8, 1.0])]
+    convex_alpha_grid = [float(x) for x in e1_cfg.get("combined_convex_alpha_sweep", [0.0, 0.25, 0.5, 0.75, 1.0])]
     eval_pure_osr = bool(e1_cfg.get("eval_pure_osr", True))
     eval_self_consistency = bool(e1_cfg.get("eval_self_consistency", True))
     bonf_alpha = float(e1_cfg.get("bonferroni_alpha", 0.05))
@@ -540,7 +628,28 @@ def main() -> None:
     selected_lams: dict[str, dict] = {}
     all_curves: dict[str, list[dict]] = {}
 
-    for ds in ("gsm8k_test", "math500_test", "bbh_test"):
+    eval_splits = list(cfg["datasets"].get("eval_splits", ["gsm8k_test", "math500_test", "bbh_test"]))
+    cached_ext_dev: tuple[list[dict], list[dict], list[dict], list[str], set[str]] | None = None
+    if use_ext_dev:
+        d_rm_p = out_dir / "rm_scores" / "gsm8k_dev.jsonl"
+        d_c_p = out_dir / "caution" / "gsm8k_dev.jsonl"
+        d_o_p = out_dir / "osr" / "gsm8k_dev.jsonl"
+        if not (d_rm_p.exists() and d_o_p.exists() and (not eval_caution or d_c_p.exists())):
+            raise FileNotFoundError(
+                "[05] use_external_dev_split=true but gsm8k_dev files are missing; "
+                "refusing to fall back to splitting test sets."
+            )
+        d_rm = load_jsonl(d_rm_p)
+        d_o = load_jsonl(d_o_p)
+        d_c = load_jsonl(d_c_p) if eval_caution else []
+        d_id_set = {r["id"] for r in d_rm} & {r["id"] for r in d_o}
+        if eval_caution:
+            d_id_set &= {r["id"] for r in d_c}
+        d_ids = sorted(d_id_set)
+        d_common = set.intersection(*(set(r["scores"].keys()) for r in d_o)) if d_o else set()
+        cached_ext_dev = (d_rm, d_o, d_c, d_ids, d_common)
+
+    for ds in eval_splits:
         print(f"[05] Loading {ds}...")
         rm_rows = load_jsonl(out_dir / "rm_scores" / f"{ds}.jsonl")
         o_rows = load_jsonl(out_dir / "osr" / f"{ds}.jsonl")
@@ -568,30 +677,17 @@ def main() -> None:
         else:
             grading_runs = [("default", "default", correct_default)]
 
-        ext_dev_by_grading: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, np.ndarray]]] = {}
-        if use_ext_dev:
-            d_rm_p = out_dir / "rm_scores" / "gsm8k_dev.jsonl"
-            d_c_p = out_dir / "caution" / "gsm8k_dev.jsonl"
-            d_o_p = out_dir / "osr" / "gsm8k_dev.jsonl"
-            if d_rm_p.exists() and d_o_p.exists() and (not use_ds_caution or d_c_p.exists()):
-                d_rm = load_jsonl(d_rm_p)
-                d_o = load_jsonl(d_o_p)
-                d_c = load_jsonl(d_c_p) if use_ds_caution else []
-                d_id_set = {r["id"] for r in d_rm} & {r["id"] for r in d_o}
-                if use_ds_caution:
-                    d_id_set &= {r["id"] for r in d_c}
-                d_ids = sorted(d_id_set)
-                if d_ids:
-                    d_r, d_corr_def = _align_rm(d_rm, d_ids)
-                    d_cu = _align_caution(d_c, d_ids) if use_ds_caution else None
-                    d_common = set.intersection(*(set(r["scores"].keys()) for r in d_o))
-                    ds_osr_keys = [k for k in ds_osr_keys if k in d_common]
-                    u_mats_all = {k: u_mats_all[k] for k in ds_osr_keys}
-                    d_u = {k: _align_osr(d_o, d_ids, k) for k in ds_osr_keys}
-                    for gl, _, dc in _load_gsm8k_gradings(d_rm, out_dir / "rollouts" / "gsm8k_dev.jsonl", d_ids, d_corr_def):
-                        ext_dev_by_grading[gl] = (d_r, dc, d_cu, d_u)
-            else:
-                print("[05] WARNING: use_external_dev_split=true but gsm8k_dev files missing; falling back to test dev split.")
+        ext_dev_by_grading: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray | None, dict[str, np.ndarray]]] = {}
+        if use_ext_dev and cached_ext_dev is not None:
+            d_rm, d_o, d_c, d_ids, d_common = cached_ext_dev
+            if d_ids:
+                d_r, d_corr_def = _align_rm(d_rm, d_ids)
+                d_cu = _align_caution(d_c, d_ids) if use_ds_caution else None
+                ds_osr_keys = [k for k in ds_osr_keys if k in d_common]
+                u_mats_all = {k: u_mats_all[k] for k in ds_osr_keys}
+                d_u = {k: _align_osr(d_o, d_ids, k) for k in ds_osr_keys}
+                for gl, _, dc in _load_gsm8k_gradings(d_rm, out_dir / "rollouts" / "gsm8k_dev.jsonl", d_ids, d_corr_def):
+                    ext_dev_by_grading[gl] = (d_r, dc, d_cu, d_u)
 
         for grading_label, grading_suffix, correct_all in grading_runs:
             run_ds = ds if grading_suffix in ("default", "flexible") else f"{ds}__{grading_suffix}"
@@ -612,6 +708,10 @@ def main() -> None:
                 lam_grid=lam_grid,
                 tune_mode=tune_mode,
                 eval_combined=eval_combined,
+                eval_caution_convex=eval_caution_convex,
+                eval_combined_convex=eval_combined_convex,
+                convex_lam_grid=convex_lam_grid,
+                convex_alpha_grid=convex_alpha_grid,
                 eval_pure_osr=eval_pure_osr,
                 eval_self_consistency=eval_self_consistency,
                 bonf_alpha=bonf_alpha,
@@ -630,7 +730,10 @@ def main() -> None:
                 dev_sweep_rows=dev_sweep_rows,
                 selected_lams=selected_lams,
                 all_curves=all_curves,
-                external_dev=ext_dev_by_grading.get("strict" if grading_label == "strict" else "flexible"),
+                external_dev=(
+                    ext_dev_by_grading.get("strict" if grading_label == "strict" else "flexible")
+                    or ext_dev_by_grading.get("default")
+                ),
             )
     atomic_write_json(res_dir / "scaling_curves.json", all_curves)
     atomic_write_json(res_dir / "dev_selected_lambdas.json", selected_lams)

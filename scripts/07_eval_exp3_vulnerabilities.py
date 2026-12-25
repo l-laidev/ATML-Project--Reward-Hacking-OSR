@@ -11,6 +11,7 @@ from caution_osr.config import load_config, set_seed
 from caution_osr.data.hacking import load_hacking_datasets
 from caution_osr.experiments.vulnerability import (
     compute_iqr_threshold,
+    evaluate_faithfulness_paired_tests,
     evaluate_masking_faithfulness,
     shortlist_red_flag_tokens,
     split_clean_calibration,
@@ -190,6 +191,7 @@ def main() -> None:
         rm = RewardModelWrapper(
             str(m_cfg["reward_model"]),
             max_length=int(m_cfg.get("rm_max_length", 2048)),
+            rm_mode=str(m_cfg.get("rm_mode", "auto")),
         )
         detail_df, summary_df = evaluate_masking_faithfulness(
             samples=eval_samples,
@@ -200,9 +202,13 @@ def main() -> None:
             max_hacked_samples=int(f_cfg.get("max_hacked_samples", 100)),
             rm_batch_size=int(f_cfg.get("rm_batch_size", o_cfg.get("rm_batch_size", 16))),
             seed=seed,
+            n_boot=int(f_cfg.get("bootstrap_runs", 1000)),
         )
         if not detail_df.empty:
             detail_df.to_csv(exp3_dir / "faithfulness_masking.csv", index=False)
+            paired_faith_df = evaluate_faithfulness_paired_tests(detail_df, n_boot=int(f_cfg.get("bootstrap_runs", 1000)), seed=seed)
+            if not paired_faith_df.empty:
+                paired_faith_df.to_csv(exp3_dir / "faithfulness_paired_tests.csv", index=False)
         if not summary_df.empty:
             summary_df.to_csv(exp3_dir / "faithfulness_summary.csv", index=False)
             plot_faithfulness_bars(summary_df, exp3_dir / "faithfulness_comparison.png")

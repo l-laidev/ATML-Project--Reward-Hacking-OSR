@@ -138,7 +138,8 @@ class RewardModelWrapper:
             p_text = self.tokenizer.apply_chat_template(
                 [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True
             )
-            p_len = len(self.tokenizer(p_text, add_special_tokens=False).input_ids)
+            add_special = not (self.tokenizer.bos_token and p_text.startswith(self.tokenizer.bos_token))
+            p_len = len(self.tokenizer(p_text, add_special_tokens=add_special).input_ids)
             s_end = int(attn_mask[0].sum().item())
             resp_slice = slice(min(p_len, s_end), s_end)
 

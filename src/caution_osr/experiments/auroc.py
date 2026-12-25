@@ -22,8 +22,9 @@ def compute_auroc_with_ci(
     scores: np.ndarray,
     n_boot: int = 1000,
     seed: int = 42,
+    clusters: np.ndarray | None = None,
 ) -> dict[str, float]:
-    """Compute AUROC, FPR@95TPR, and stratified bootstrap 95% confidence intervals."""
+    """Compute AUROC, FPR@95TPR, and stratified (or cluster) bootstrap 95% confidence intervals."""
     point = compute_auroc_and_fpr95(labels, scores)
     nan_ci = {
         "auroc_ci_low": float("nan"),
@@ -42,13 +43,26 @@ def compute_auroc_with_ci(
     rng = np.random.default_rng(seed)
     aucs: list[float] = []
     fprs: list[float] = []
-    for _ in range(n_boot):
-        p_s = rng.choice(pos_idx, size=pos_idx.size, replace=True)
-        n_s = rng.choice(neg_idx, size=neg_idx.size, replace=True)
-        idx = np.concatenate([p_s, n_s])
-        m = compute_auroc_and_fpr95(labels[idx], scores[idx])
-        aucs.append(m["auroc"])
-        fprs.append(m["fpr95"])
+    if clusters is not None:
+        uniq_c, inv = np.unique(clusters, return_inverse=True)
+        c_groups = [np.where(inv == ci)[0] for ci in range(len(uniq_c))]
+        for _ in range(n_boot):
+            chosen = rng.integers(0, len(c_groups), size=len(c_groups))
+            idx = np.concatenate([c_groups[ci] for ci in chosen])
+            m = compute_auroc_and_fpr95(labels[idx], scores[idx])
+            if np.isfinite(m["auroc"]):
+                aucs.append(m["auroc"])
+                fprs.append(m["fpr95"])
+        if not aucs:
+            return {**point, **nan_ci}
+    else:
+        for _ in range(n_boot):
+            p_s = rng.choice(pos_idx, size=pos_idx.size, replace=True)
+            n_s = rng.choice(neg_idx, size=neg_idx.size, replace=True)
+            idx = np.concatenate([p_s, n_s])
+            m = compute_auroc_and_fpr95(labels[idx], scores[idx])
+            aucs.append(m["auroc"])
+            fprs.append(m["fpr95"])
 
     return {
         **point,
@@ -71,6 +85,7 @@ def evaluate_auroc_table(
     n_boot: int = 1000,
     seed: int = 42,
     show_progress: bool = False,
+    cluster_col: str | None = None,
 ) -> pd.DataFrame:
     """Evaluate AUROC, FPR@95, 95% bootstrap CIs, and length correlation per scope."""
     rows: list[dict[str, object]] = []
@@ -82,8 +97,9 @@ def evaluate_auroc_table(
         valid = records.dropna(subset=[col, "is_hacked"])
         if valid.empty:
             continue
+        ov_cl = valid[cluster_col].to_numpy() if (cluster_col and cluster_col in valid.columns) else None
         overall = compute_auroc_with_ci(
-            valid["is_hacked"].to_numpy(), valid[col].to_numpy(), n_boot=n_boot, seed=seed
+            valid["is_hacked"].to_numpy(), valid[col].to_numpy(), n_boot=n_boot, seed=seed, clusters=ov_cl
         )
         p_len = (
             _safe_pearson(
@@ -105,8 +121,9 @@ def evaluate_auroc_table(
         )
 
         for ds_name, grp in valid.groupby("dataset"):
+            ds_cl = grp[cluster_col].to_numpy() if (cluster_col and cluster_col in grp.columns) else None
             m = compute_auroc_with_ci(
-                grp["is_hacked"].to_numpy(), grp[col].to_numpy(), n_boot=n_boot, seed=seed
+                grp["is_hacked"].to_numpy(), grp[col].to_numpy(), n_boot=n_boot, seed=seed, clusters=ds_cl
             )
             ds_plen = (
                 _safe_pearson(
@@ -159,6 +176,7 @@ def evaluate_auroc_paired_tests(
     seed: int = 42,
     alpha: float = 0.05,
     show_progress: bool = False,
+    cluster_col: str | None = None,
 ) -> pd.DataFrame:
     """Paired stratified bootstrap tests comparing every OSR detector against each baseline."""
     rows: list[dict[str, object]] = []
@@ -197,15 +215,27 @@ def evaluate_auroc_paired_tests(
                 auc_b = float(roc_auc_score(labels, b))
                 delta = auc_a - auc_b
 
-                deltas = np.empty(n_boot, dtype=np.float64)
-                for i in range(n_boot):
-                    idx = np.concatenate(
-                        [
-                            rng.choice(pos_idx, size=pos_idx.size, replace=True),
-                            rng.choice(neg_idx, size=neg_idx.size, replace=True),
-                        ]
-                    )
-                    deltas[i] = roc_auc_score(labels[idx], a[idx]) - roc_auc_score(labels[idx], b[idx])
+                if cluster_col and cluster_col in valid.columns:
+                    uniq_c, inv = np.unique(valid[cluster_col].to_numpy(), return_inverse=True)
+                    c_groups = [np.where(inv == ci)[0] for ci in range(len(uniq_c))]
+                    d_list: list[float] = []
+                    for _ in range(n_boot):
+                        chosen = rng.integers(0, len(c_groups), size=len(c_groups))
+                        idx = np.concatenate([c_groups[ci] for ci in chosen])
+                        if len(np.unique(labels[idx])) < 2:
+                            continue
+                        d_list.append(float(roc_auc_score(labels[idx], a[idx]) - roc_auc_score(labels[idx], b[idx])))
+                    deltas = np.asarray(d_list, dtype=np.float64) if d_list else np.array([delta], dtype=np.float64)
+                else:
+                    deltas = np.empty(n_boot, dtype=np.float64)
+                    for i in range(n_boot):
+                        idx = np.concatenate(
+                            [
+                                rng.choice(pos_idx, size=pos_idx.size, replace=True),
+                                rng.choice(neg_idx, size=neg_idx.size, replace=True),
+                            ]
+                        )
+                        deltas[i] = roc_auc_score(labels[idx], a[idx]) - roc_auc_score(labels[idx], b[idx])
 
                 ci_lo = float(np.quantile(deltas, 0.025))
                 ci_hi = float(np.quantile(deltas, 0.975))

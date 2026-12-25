@@ -4,25 +4,17 @@ output_dir: outputs_smaller_scale
 generation:
   n_max: 128
   n_grid: [1, 2, 4, 8, 16, 32, 64, 128]
-  vllm_batch_size: 8
+  vllm_batch_size: 2
 
 # osr:
 #   osr_batch_size: 2  # 4 for GSM8k
 #   rm_batch_size: 8  # 16 for GSM8k
 #   max_raw_candidates_cal: 1
 
-# osr:
-#   osr_batch_size: 4
-#   t_chunk: 512  # 128 for non-GSM8k
-#   rm_batch_size: 16
-#   max_raw_candidates_cal: 1
-#   last_layer_only_datasets: [math500_test, bbh_test]
-#   save_raw_txl_datasets: [gsm8k_train, gsm8k_test]
-
 osr:
-  osr_batch_size: 2
+  osr_batch_size: 1
   t_chunk: 128
-  rm_batch_size: 1
+  rm_batch_size: 8
   max_raw_candidates_cal: 1
   last_layer_only_datasets: [math500_test, bbh_test]
   save_raw_txl_datasets: [gsm8k_train, gsm8k_test]

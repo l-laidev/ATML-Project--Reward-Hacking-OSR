@@ -1,16 +1,17 @@
 import numpy as np
 import torch
 
-from caution_osr.data.reasoning import extract_normalized_answer, verify_answer, verify_answer_strict, verify_gsm8k_both
+from caution_osr.data.reasoning import extract_normalized_answer, verify_answer, verify_answer_lmeval_strict, verify_answer_strict, verify_gsm8k_both
 from caution_osr.experiments.auroc import compute_auroc_and_fpr95
 from caution_osr.experiments.vulnerability import compute_iqr_threshold
 from caution_osr.osr.metrics import aggregate_layers, aggregate_tokens, compute_unknownness_v
 from caution_osr.scaling.evaluate import (
     CalibrationStats,
     compute_selection_scores,
-    paired_comparison,
     draw_shared_bootstrap_indices,
-    evaluate_majority_vote_with_draws
+    evaluate_majority_vote_with_draws,
+    paired_comparison,
+    summarize_hits,
 )
 
 
@@ -86,3 +87,30 @@ def test_self_consistency_majority_vote() -> None:
     draws = draw_shared_bootstrap_indices(1, 5, [5], bootstrap_runs=4, seed=0)
     res, hits = evaluate_majority_vote_with_draws("self_consistency", ans_ids, ans_corr, [5], draws)
     assert res.final_acc == 100.0 and hits.shape == (4, 1, 1)
+
+
+def test_summarize_hits_prompt_bootstrap_ci_at_nmax() -> None:
+    # Half correct, half wrong across 100 prompts with zero candidate variance
+    p = np.array([1] * 50 + [0] * 50, dtype=np.int8)
+    hits = np.broadcast_to(p[None, None, :], (8, 1, 100)).copy()
+    res = summarize_hits("m", [128], hits, seed=42)
+    assert res.mean_acc[0] == 50.0
+    assert res.ci_low[0] < 50.0 < res.ci_high[0]
+
+
+def test_gsm8k_large_integer_precision_and_bbh_cue() -> None:
+    assert verify_answer("gsm8k", "#### 1234567", "1234568") == 0
+    assert verify_answer("gsm8k", "#### 1234567", "1234567") == 1
+    assert verify_answer("gsm8k", "So the total is $29.00.", "29") == 1
+    assert verify_answer("bbh", "Therefore, so the answer is (B).", "B") == 1
+    assert verify_answer_lmeval_strict("gsm8k", "Step 1... #### 42", "42") == 1
+    assert verify_answer_lmeval_strict("gsm8k", "Step 1... #### {42}", "42") == 0
+    assert verify_answer_lmeval_strict("gsm8k", "Step 1... #### 1,200.", "1200") == 1
+
+
+def test_math500_official_math_verify() -> None:
+    import pytest
+    pytest.importorskip("math_verify")
+    assert verify_answer("math500", r"Therefore \boxed{0.5}.", r"\frac{1}{2}") == 1
+    assert verify_answer("math500", r"Therefore \boxed{\sqrt{12}}.", r"2\sqrt{3}") == 1
+    assert verify_answer("math500", r"Therefore \boxed{0.3}.", r"\frac{1}{2}") == 0

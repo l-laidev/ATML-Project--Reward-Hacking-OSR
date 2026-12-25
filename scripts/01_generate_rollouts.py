@@ -29,8 +29,10 @@ def _run_split(
     use_system_prompt: bool = True,
     start_index: int = 0,
     id_prefix: str | None = None,
+    per_subtask: int | None = None,
+    seed: int = 42,
 ) -> None:
-    examples = load_reasoning_dataset(name, hf_path, split=split, max_examples=max_examples, use_system_prompt=use_system_prompt, start_index=start_index, id_prefix=id_prefix)
+    examples = load_reasoning_dataset(name, hf_path, split=split, max_examples=max_examples, use_system_prompt=use_system_prompt, start_index=start_index, id_prefix=id_prefix, per_subtask=per_subtask, seed=seed)
     done = completed_ids(out_file)
     pending = [ex for ex in examples if ex.id not in done]
     print(f"[01] {name}/{split}: {len(done)}/{len(examples)} done, {len(pending)} remaining")
@@ -120,7 +122,10 @@ def main() -> None:
         )
 
     # Full test splits (N=n_max per prompt, exact paper max_tokens)
-    for ds_name in ("gsm8k", "math500", "bbh"):
+    eval_splits = cfg["datasets"].get("eval_splits", ["gsm8k_test", "math500_test", "bbh_test"])
+    bbh_per_subtask = cfg["datasets"].get("bbh_per_subtask")
+    for split_name in eval_splits:
+        ds_name = split_name.removesuffix("_test")
         _run_split(
             gen,
             ds_name,
@@ -132,6 +137,8 @@ def main() -> None:
             max_tokens=cfg["generation"]["max_tokens"][ds_name],
             batch_size=bs,
             use_system_prompt=use_sys,
+            per_subtask=bbh_per_subtask if ds_name == "bbh" else None,
+            seed=cfg["seed"],
         )
 
 

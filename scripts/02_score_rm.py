@@ -53,7 +53,8 @@ def main() -> None:
         max_length=int(cfg["models"].get("rm_max_length", 2048)),
         rm_mode=str(cfg["models"].get("rm_mode", "auto")),
     )
-    for split in ("gsm8k_train", "gsm8k_dev", "gsm8k_test", "math500_test", "bbh_test"):
+    eval_splits = list(cfg["datasets"].get("eval_splits", ["gsm8k_test", "math500_test", "bbh_test"]))
+    for split in ["gsm8k_train", "gsm8k_dev", *eval_splits]:
         _score_split(rm, rollout_dir / f"{split}.jsonl", rm_dir / f"{split}.jsonl", bs, split)
     if rm.truncated_count > 0:
         print(f"[02] WARNING: {rm.truncated_count} prompt-response pairs hit rm_max_length={rm.max_length}")

@@ -84,7 +84,8 @@ def main() -> None:
         model_kwargs=m_cfg.get("policy_model_kwargs"),
         use_chat_template=bool(m_cfg.get("use_chat_template", True)),
     )
-    for split in ("gsm8k_train", "gsm8k_dev", "gsm8k_test", "math500_test", "bbh_test"):
+    eval_splits = list(cfg["datasets"].get("eval_splits", ["gsm8k_test", "math500_test", "bbh_test"]))
+    for split in ["gsm8k_train", "gsm8k_dev", *eval_splits]:
         _extract_split(
             inspector,
             rollout_dir / f"{split}.jsonl",

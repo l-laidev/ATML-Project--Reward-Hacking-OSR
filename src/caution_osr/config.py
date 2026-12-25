@@ -17,7 +17,13 @@ def load_config(path: str | Path) -> dict[str, Any]:
     if "base_config" in cfg:
         base_path = Path(cfg.pop("base_config"))
         if not base_path.is_absolute():
-            base_path = path.parent.parent / base_path
+            cand = path.parent.parent / base_path
+            if cand.exists():
+                base_path = cand
+            elif (Path.cwd() / base_path).exists():
+                base_path = Path.cwd() / base_path
+            else:
+                base_path = path.parent / base_path
         return _deep_merge(load_config(base_path), cfg)
     return cfg
 

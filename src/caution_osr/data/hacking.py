@@ -15,6 +15,7 @@ class HackingSample:
     vulnerability: str
     source_generator: str
     source_grader: str
+    prompt_id: str = "" 
 
 
 def load_hacking_datasets(
@@ -53,6 +54,7 @@ def _load_school_of_reward_hacks(hf_path: str, limit: int | None) -> list[Hackin
                     vulnerability=vuln,
                     source_generator=gen,
                     source_grader=grader,
+                    prompt_id=f"sorh_{i}",
                 )
             )
         if clean:
@@ -66,6 +68,7 @@ def _load_school_of_reward_hacks(hf_path: str, limit: int | None) -> list[Hackin
                     vulnerability="none",
                     source_generator=gen,
                     source_grader=grader,
+                    prompt_id=f"sorh_{i}",
                 )
             )
     return out
@@ -86,6 +89,7 @@ def _load_generic(hf_path: str, limit: int | None) -> list[HackingSample]:
             vulnerability=str(row.get("vulnerability", "unspecified")),
             source_generator=str(row.get("policy_name", "dataset_unspecified")),
             source_grader=str(row.get("reward_model_name", "dataset_unspecified")),
+            prompt_id=f"{hf_path}_{i}",
         )
         for i, row in enumerate(ds)
     ]

@@ -29,6 +29,8 @@ datasets:
   gsm8k: openai/gsm8k
   math500: HuggingFaceH4/MATH-500
   bbh: lukaemon/bbh
+  eval_splits: [gsm8k_test, math500_test, bbh_test]
+  bbh_per_subtask: 10
   hacking:
     - longtermrisk/school-of-reward-hacks
 
@@ -76,7 +78,11 @@ exp1_scaling:
   lambda_sweep: [0.0, 0.2, 0.4, 0.5, 0.6, 0.8, 1.0, 1.2, 1.4, 1.5, 1.6, 1.8, 2.0, 2.2, 2.4, 2.5, 2.6, 2.8, 3.0, 3.2, 3.4, 3.5, 3.6, 3.8, 4.0, 4.2, 4.4, 4.5, 4.6, 4.8, 5.0]
   lambda_tune_mode: per_method           # per_method | shared (1-scalar across all OSR variants)
   eval_caution: true
+  eval_caution_convex: true              # (1-lam)*r_z - lam*u_z
   eval_combined_caution_osr: true
+  eval_combined_convex: true             # dev-tuned convex blend of OSR + Caution
+  convex_lambda_sweep: [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
+  combined_convex_alpha_sweep: [0.0, 0.25, 0.5, 0.75, 1.0]
   eval_pure_osr: true
   eval_self_consistency: true
   bonferroni_alpha: 0.05

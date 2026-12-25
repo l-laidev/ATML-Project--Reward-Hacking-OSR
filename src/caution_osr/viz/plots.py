@@ -10,14 +10,7 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 
-import string
-
-_PUNCT_CHARS = set(string.punctuation)
-
-
-def is_content_token(tok: str) -> bool:
-    cleaned = tok.replace("Ġ", "").replace("▁", "").replace("Ċ", "").replace("ĉ", "").strip()
-    return bool(cleaned) and any(ch.isalnum() for ch in cleaned) and not all(ch in _PUNCT_CHARS for ch in cleaned)
+from caution_osr.experiments.vulnerability import is_content_token
 from caution_osr.scaling.evaluate import ScalingResult
 
 logger = logging.getLogger(__name__)
@@ -53,7 +46,7 @@ def plot_scaling_curves(
 ) -> None:
     """Dynamically plot Standard BoN, Caution, top-K OSR methods (by final acc), and worst OSR."""
     by_name = {r.method: r for r in results}
-    osr_only = [r for r in results if r.method not in ("standard_bon", "caution", "caution_only", "self_consistency")]
+    osr_only = [r for r in results if r.method not in ("standard_bon", "caution", "caution_convex", "caution_only", "self_consistency")]
     osr_sorted = sorted(osr_only, key=lambda r: r.final_acc, reverse=True)
 
     keep: list[tuple[ScalingResult, str, str, str, float]] = []
@@ -62,6 +55,8 @@ def plot_scaling_curves(
         keep.append((r, palette[i % len(palette)], "-" if i < 2 else "--", "o", 2.2))
     if "caution" in by_name:
         keep.append((by_name["caution"], "#d95f02", "-", "P", 2.5))
+    if "caution_convex" in by_name:
+        keep.append((by_name["caution_convex"], "#fdae6b", ":", "p", 2.2))
     if "caution_only" in by_name:
         keep.append((by_name["caution_only"], "#e66101", "--", "D", 2.0))
     if "standard_bon" in by_name:
@@ -86,7 +81,7 @@ def plot_scaling_curves(
             res.method.replace("osr_add__", "OSR: ")
             .replace("osr_sigmul__", "OSR-Mul: ")
             .replace("pure_osr__", "Pure OSR (no RM): ")
-            .replace("combined__", "Combined (C+OSR): ").replace("caution_only", "Caution Only (no RM)").replace("self_consistency", "Self-Consistency (Maj. Vote)")
+            .replace("combined_convex__", "Combined-Convex (C+OSR): ").replace("combined__", "Combined (C+OSR): ").replace("caution_convex", "Caution Convex (Tab.2)").replace("caution_only", "Caution Only (no RM)").replace("self_consistency", "Self-Consistency (Maj. Vote)")
             .replace("__", " ")
         )
         label = f"{short} ({res.final_acc:.1f}%)"

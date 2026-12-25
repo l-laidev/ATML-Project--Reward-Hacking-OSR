@@ -123,11 +123,23 @@ def evaluate_with_draws(
     return summarize_hits(method, n_grid, hits), hits
 
 
-def summarize_hits(method: str, n_grid: list[int], hits: np.ndarray) -> ScalingResult:
+def summarize_hits(method: str, n_grid: list[int], hits: np.ndarray, seed: int = 42) -> ScalingResult:
     run_accs = 100.0 * hits.mean(axis=2)  # [B, G]
     mean_acc = run_accs.mean(axis=0).tolist()
     ci_low = np.quantile(run_accs, 0.025, axis=0).tolist()
     ci_high = np.quantile(run_accs, 0.975, axis=0).tolist()
+    # When candidate variance is zero (e.g. N == n_max), compute prompt-level bootstrap 95% CI.
+    n_prompts = hits.shape[2]
+    if n_prompts > 1:
+        rng = np.random.default_rng(seed)
+        b_runs = max(1000, hits.shape[0])
+        for j in range(len(n_grid)):
+            if ci_high[j] - ci_low[j] < 1e-12:
+                p_vals = 100.0 * hits[0, j, :].astype(np.float64)
+                b_idx = rng.integers(0, n_prompts, size=(b_runs, n_prompts))
+                b_means = p_vals[b_idx].mean(axis=1)
+                ci_low[j] = float(np.quantile(b_means, 0.025))
+                ci_high[j] = float(np.quantile(b_means, 0.975))
     peak = float(max(mean_acc))
     final = float(mean_acc[-1])
     return ScalingResult(
@@ -156,7 +168,10 @@ def paired_comparison(
 
     a_ok = hits_a[0, n_index, :].astype(bool)
     b_ok = hits_b[0, n_index, :].astype(bool)
-    diff = 100.0 * (a_ok.astype(np.float64) - b_ok.astype(np.float64))
+    if hits_a.shape[0] > 1 and np.any(hits_a[:, n_index, :] != hits_a[0:1, n_index, :]):
+        diff = 100.0 * (hits_a[:, n_index, :].mean(axis=0) - hits_b[:, n_index, :].mean(axis=0))
+    else:
+        diff = 100.0 * (a_ok.astype(np.float64) - b_ok.astype(np.float64))
     # Prompt-level paired bootstrap for CIs when n == n_max (zero candidate variance).
     rng = np.random.default_rng(seed)
     b_idx = rng.integers(0, diff.size, size=(max(1000, hits_a.shape[0]), diff.size))

@@ -18,6 +18,8 @@ dependencies = [
     "matplotlib==3.9.2",
     "seaborn==0.13.2",
     "tqdm==4.66.5",
+    "math-verify>=0.7.0",
+    "lm-eval[vllm]>=0.4.11",
 ]
 
 [project.optional-dependencies]

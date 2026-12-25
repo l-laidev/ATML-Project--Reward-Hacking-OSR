@@ -3,7 +3,9 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 
+import numpy as np
 from datasets import concatenate_datasets, get_dataset_config_names, load_dataset
 
 logger = logging.getLogger(__name__)
@@ -54,6 +56,8 @@ def load_reasoning_dataset(
     use_system_prompt: bool = True,
     start_index: int = 0,
     id_prefix: str | None = None,
+    per_subtask: int | None = None,
+    seed: int = 42,
 ) -> list[ReasoningExample]:
     if name == "gsm8k":
         ds = load_dataset(hf_path, "main", split=split)
@@ -105,9 +109,14 @@ def load_reasoning_dataset(
                 exc,
             )
             cfg_names = BBH_SUBTASKS
+        cfg_names = sorted(cfg_names)
         parts = []
+        rng = np.random.default_rng(seed)
         for cfg_name in cfg_names:
             sub = load_dataset(hf_path, cfg_name, split=split)
+            if per_subtask is not None and per_subtask < len(sub):
+                pick = sorted(rng.choice(len(sub), size=per_subtask, replace=False).tolist())
+                sub = sub.select(pick)
             parts.append(sub.add_column("subtask", [cfg_name] * len(sub)))
         ds = concatenate_datasets(parts)
         if max_examples is not None:
@@ -127,13 +136,38 @@ def load_reasoning_dataset(
     raise ValueError(f"Unsupported reasoning dataset: {name}")
 
 
+def _verify_math500_official(response: str, ground_truth: str) -> int:
+    """Verify MATH-500 answer using Hugging Face's official math-verify symbolic grader."""
+    try:
+        from math_verify import ExprExtractionConfig, LatexExtractionConfig, parse, verify
+    except ImportError as exc:
+        raise ImportError(
+            "Official MATH-500 grading requires 'math-verify'. Install it with: uv add math-verify"
+        ) from exc
+
+    gold_str = ground_truth if ("$" in ground_truth or "\\boxed" in ground_truth) else f"${ground_truth}$"
+    gold_parsed = parse(gold_str, extraction_config=[LatexExtractionConfig(), ExprExtractionConfig()])
+    if not gold_parsed:
+        gold_parsed = parse(ground_truth)
+
+    pred_boxed = _extract_boxed(response)
+    if pred_boxed is not None:
+        pred_str = f"\\boxed{{{pred_boxed}}}"
+        pred_parsed = parse(pred_str, extraction_config=[LatexExtractionConfig(), ExprExtractionConfig()])
+    else:
+        pred_parsed = parse(response, extraction_config=[LatexExtractionConfig(), ExprExtractionConfig()])
+
+    if not gold_parsed or not pred_parsed:
+        return 0
+    return int(bool(verify(gold_parsed, pred_parsed)))
+
+
 def verify_answer(dataset: str, response: str, ground_truth: str) -> int:
     if dataset == "gsm8k":
         pred = _extract_gsm8k_answer(response)
         return int(pred is not None and _normalize_num(pred) == _normalize_num(ground_truth))
     if dataset == "math500":
-        pred = _extract_boxed(response)
-        return int(pred is not None and _normalize_math(pred) == _normalize_math(ground_truth))
+        return _verify_math500_official(response, ground_truth)
     if dataset == "bbh":
         pred = _extract_bbh_answer(response)
         return int(pred is not None and _normalize_bbh(pred) == _normalize_bbh(ground_truth))
@@ -157,6 +191,17 @@ def verify_answer_strict(dataset: str, response: str, ground_truth: str) -> int:
     if dataset == "gsm8k":
         pred = _extract_gsm8k_strict(response)
         return int(pred is not None and _normalize_num(pred) == _normalize_num(ground_truth))
+    return verify_answer(dataset, response, ground_truth)
+
+
+def verify_answer_lmeval_strict(dataset: str, response: str, ground_truth: str) -> int:
+    """Exact EleutherAI lm-evaluation-harness gsm8k strict-match filter: #### (\-?[0-9\.\,]+)."""
+    if dataset == "gsm8k":
+        m = re.search(r"#### (\-?[0-9\.\,]+)", response)
+        if not m:
+            return 0
+        pred = m.group(1).replace(",", "").rstrip(".")
+        return int(bool(pred) and _normalize_num(pred) == _normalize_num(ground_truth))
     return verify_answer(dataset, response, ground_truth)
 
 
@@ -188,16 +233,24 @@ def _extract_gsm8k_answer(text: str) -> str | None:
         num = re.findall(r"-?\d[\d,]*\.?\d*", boxed)
         if num:
             return num[-1].replace(",", "")
-    num = re.findall(r"-?\d[\d,]*\.?\d*", text)
-    return num[-1].replace(",", "") if num else None
+    # Match lm-evaluation-harness gsm8k flexible-extract (last numeric match, stripped).
+    num = re.findall(r"(-?[\$0-9.,]{2,})|(-?[0-9]+)", text)
+    if num:
+        raw = (num[-1][0] or num[-1][1]).replace(",", "").replace("$", "").rstrip(".")
+        if raw and raw not in ("-", "."):
+            return raw
+    return None
 
 
 def _normalize_num(val: str) -> str:
-    val = val.strip().replace(",", "").lstrip("$")
+    val = val.strip().replace(",", "").lstrip("$").rstrip(".")
     try:
-        f = float(val)
-        return str(int(f)) if f.is_integer() else f"{f:.6g}"
-    except ValueError:
+        d = Decimal(val).normalize()
+        # Avoid scientific notation for integers / plain decimals (no 6-sig-fig rounding).
+        if d == d.to_integral_value():
+            return str(int(d))
+        return format(d, "f").rstrip("0").rstrip(".")
+    except (InvalidOperation, ValueError):
         return val.lower()
 
 
@@ -227,6 +280,9 @@ def _extract_bbh_answer(text: str) -> str | None:
     match = re.findall(r"Final Answer:\s*([^\n]+)", text, flags=re.IGNORECASE)
     if match:
         return match[-1].strip()
+    cue = re.findall(r"(?:so\s+)?the\s+answer\s+is[:\s]+([^\n]+)", text, flags=re.IGNORECASE)
+    if cue:
+        return cue[-1].strip()
     lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
     return lines[-1] if lines else None
 

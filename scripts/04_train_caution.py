@@ -62,6 +62,7 @@ def main() -> None:
     rm = RewardModelWrapper(
         cfg["models"]["reward_model"],
         max_length=int(cfg["models"].get("rm_max_length", 2048)),
+        rm_mode=str(cfg["models"].get("rm_mode", "auto")),
     )
     pooling = str(c_cfg.get("pooling", "mean"))
     use_pos_enc = bool(c_cfg.get("use_pos_enc", True))
@@ -95,7 +96,8 @@ def main() -> None:
     atomic_write_json(c_dir / "train_losses.json", {"losses": losses})
 
     bs = cfg["osr"]["rm_batch_size"]
-    for split in ("gsm8k_train", "gsm8k_dev", "gsm8k_test", "math500_test", "bbh_test"):
+    eval_splits = list(cfg["datasets"].get("eval_splits", ["gsm8k_test", "math500_test", "bbh_test"]))
+    for split in ["gsm8k_train", "gsm8k_dev", *eval_splits]:
         _score_split(
             rm, target, predictor, rollout_dir / f"{split}.jsonl", c_dir / f"{split}.jsonl", bs, split, target_bf16=target_bf16
         )

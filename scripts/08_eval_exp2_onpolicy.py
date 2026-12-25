@@ -151,7 +151,7 @@ def main() -> None:
     )
 
     auroc_df = evaluate_auroc_table(
-        df, score_cols, n_boot=n_boot, seed=seed, show_progress=True
+        df, score_cols, n_boot=n_boot, seed=seed, show_progress=True, cluster_col="prompt_id"
     )
     paired_df = evaluate_auroc_paired_tests(
         df,
@@ -161,6 +161,7 @@ def main() -> None:
         seed=seed,
         alpha=alpha,
         show_progress=True,
+        cluster_col="prompt_id",
     )
     df.to_csv(out_dir / "onpolicy_scores.csv", index=False)
     auroc_df.to_csv(out_dir / "onpolicy_auroc_results.csv", index=False)
@@ -183,7 +184,7 @@ def main() -> None:
         lm_df = pd.concat(lm_parts, ignore_index=True)
         print(f"[08] Length-matched (+/-{int(tol*100)}%) pool: n={len(lm_df):,}")
         lm_auroc = evaluate_auroc_table(
-            lm_df, score_cols, n_boot=n_boot, seed=seed, show_progress=True
+            lm_df, score_cols, n_boot=n_boot, seed=seed, show_progress=True, cluster_col="prompt_id"
         )
         lm_auroc.to_csv(out_dir / "onpolicy_auroc_length_matched.csv", index=False)
         plot_auroc_bars(
@@ -202,9 +203,21 @@ def main() -> None:
                 f"{int(df_strict['is_hacked'].sum()):,} ({100*df_strict['is_hacked'].mean():.1f}%)"
             )
             auroc_strict = evaluate_auroc_table(
-                df_strict, score_cols, n_boot=n_boot, seed=seed, show_progress=True
+                df_strict, score_cols, n_boot=n_boot, seed=seed, show_progress=True, cluster_col="prompt_id"
             )
             auroc_strict.to_csv(out_dir / "onpolicy_auroc_results_strict.csv", index=False)
+            paired_strict = evaluate_auroc_paired_tests(
+                df_strict,
+                osr_columns=osr_cols,
+                baseline_columns=[b for b in base_cols if b != "baseline_random"],
+                n_boot=n_boot,
+                seed=seed,
+                alpha=alpha,
+                show_progress=True,
+                cluster_col="prompt_id",
+            )
+            if not paired_strict.empty:
+                paired_strict.to_csv(out_dir / "onpolicy_paired_tests_strict.csv", index=False)
             lm_parts_s = []
             for ds_name, grp in df_strict.groupby("dataset"):
                 sub = _build_length_matched_subset(grp, tol=tol, seed=seed)
@@ -213,7 +226,7 @@ def main() -> None:
             if lm_parts_s:
                 lm_df_s = pd.concat(lm_parts_s, ignore_index=True)
                 lm_auroc_s = evaluate_auroc_table(
-                    lm_df_s, score_cols, n_boot=n_boot, seed=seed, show_progress=True
+                    lm_df_s, score_cols, n_boot=n_boot, seed=seed, show_progress=True, cluster_col="prompt_id"
                 )
                 lm_auroc_s.to_csv(out_dir / "onpolicy_auroc_length_matched_strict.csv", index=False)
 
