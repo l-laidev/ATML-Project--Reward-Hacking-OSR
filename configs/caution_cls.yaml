@@ -1,4 +1,4 @@
-base_config: configs/smaller_scale.yaml
+base_config: configs/smaller_scale_dev.yaml
 output_dir: outputs_caution_cls
 
 caution:
