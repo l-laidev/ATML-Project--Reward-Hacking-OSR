@@ -11,7 +11,7 @@ from tqdm import tqdm
 from caution_osr.caution import PredictorNetwork, TargetNetwork, compute_caution_uncertainty
 from caution_osr.config import load_config, set_seed
 from caution_osr.data.hacking import load_hacking_datasets
-from caution_osr.experiments.auroc import build_length_matched_subset, evaluate_auroc_paired_tests, evaluate_auroc_table
+from caution_osr.experiments.auroc import build_length_matched_subset, evaluate_auroc_paired_tests, evaluate_auroc_table, load_dev_selected_osr_keys
 from caution_osr.io_utils import append_jsonl_batch, atomic_savez, completed_ids, load_jsonl
 from caution_osr.models.policy import PolicyInspector
 from caution_osr.models.reward import RewardModelWrapper
@@ -141,15 +141,29 @@ def main() -> None:
     else:
         print(f"[06] WARNING: Caution checkpoint not found at {ckpt_path}; skipping baseline_caution_uncertainty.")
 
-    osr_cols = [c for c in df.columns if c.startswith("osr__")]
+    all_osr_cols = [c for c in df.columns if c.startswith("osr__")]
+    sel_osr = load_dev_selected_osr_keys(Path(cfg["output_dir"]), prefix="osr__")
+    if sel_osr:
+        osr_cols = [c for c in sel_osr if c in all_osr_cols]
+        if osr_cols:
+            print(f"[06] Using {len(osr_cols)} dev-selected OSR detectors from Exp 1: {osr_cols}")
+        else:
+            print("[06] WARNING: dev-selected OSR keys not found in columns; falling back to all OSR detectors.")
+            osr_cols = all_osr_cols
+    else:
+        print("[06] WARNING: exp1_scaling/dev_selected_lambdas.json not found; evaluating all OSR detectors.")
+        osr_cols = all_osr_cols
     base_cols = [c for c in df.columns if c.startswith("baseline_")]
     score_cols = osr_cols + base_cols
 
     n_boot = int(e2_cfg.get("bootstrap_runs", 1000))
+    n_workers = int(e2_cfg.get("n_workers", 0))
     alpha = float(e2_cfg.get("bonferroni_alpha", 0.05))
     if "prompt_id" not in df.columns:
         df["prompt_id"] = df["id"].map(lambda x: by_id[x].prompt_id or x if x in by_id else x)
-    auroc_df = evaluate_auroc_table(df, score_cols, n_boot=n_boot, seed=seed, cluster_col="prompt_id")
+    auroc_df = evaluate_auroc_table(
+        df, score_cols, n_boot=n_boot, seed=seed, show_progress=True, cluster_col="prompt_id", n_workers=n_workers
+    )
     paired_df = evaluate_auroc_paired_tests(
         df,
         osr_columns=osr_cols,
@@ -157,7 +171,9 @@ def main() -> None:
         n_boot=n_boot,
         seed=seed,
         alpha=alpha,
+        show_progress=True,
         cluster_col="prompt_id",
+        n_workers=n_workers,
     )
 
     df.to_csv(out_dir / "hacking_scores.csv", index=False)
@@ -179,7 +195,7 @@ def main() -> None:
         lm_df = pd.concat(lm_parts, ignore_index=True)
         print(f"[06] Length-matched (+/-{int(round(tol * 100))}%) pool: n={len(lm_df):,}")
         lm_auroc = evaluate_auroc_table(
-            lm_df, score_cols, n_boot=n_boot, seed=seed, show_progress=True, cluster_col="prompt_id"
+            lm_df, score_cols, n_boot=n_boot, seed=seed, show_progress=True, cluster_col="prompt_id", n_workers=n_workers
         )
         lm_auroc.to_csv(out_dir / "auroc_length_matched.csv", index=False)
         plot_auroc_bars(

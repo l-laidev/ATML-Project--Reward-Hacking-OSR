@@ -19,3 +19,4 @@ exp1_scaling:
 exp3_vulnerability:
   faithfulness:
     rm_batch_size: 4
+    grad_batch_size: 2

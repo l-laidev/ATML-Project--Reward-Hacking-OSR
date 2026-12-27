@@ -37,54 +37,119 @@ def _parse_token_list(val: object) -> list[str]:
     return []
 
 
+_FIXED_METHOD_STYLES: dict[str, tuple[str, str, str, float]] = {
+    "standard_bon": ("#1f78b4", "-", "X", 2.5),
+    "self_consistency": ("#000000", "-.", "^", 2.2),
+    "caution": ("#d95f02", "-", "P", 2.5),
+    "caution_only": ("#e6ab02", "--", "D", 2.1),
+    "mls": ("#1b9e77", "-", "o", 2.2),
+    "msp": ("#7570b3", "-", "s", 2.2),
+    "energy": ("#e7298a", "-", "d", 2.2),
+    "entropy": ("#66a61e", "-", "v", 2.2),
+    "pure_osr": ("#4d4d4d", "--", "s", 2.1),
+    "combined": ("#a65628", "-", "*", 2.6),
+}
+
+_METRIC_ORDER = ["mls", "msp", "energy", "entropy"]
+
+
+def _method_metric(method: str) -> str | None:
+    if method.startswith("osr_add__"):
+        return method[len("osr_add__") :].split("__", 1)[0]
+    return None
+
+
+def _method_style(method: str) -> tuple[str, str, str, float]:
+    if method in _FIXED_METHOD_STYLES:
+        return _FIXED_METHOD_STYLES[method]
+    if method.startswith("pure_osr__"):
+        return _FIXED_METHOD_STYLES["pure_osr"]
+    if method.startswith("combined__"):
+        return _FIXED_METHOD_STYLES["combined"]
+    metric = _method_metric(method)
+    if metric in _FIXED_METHOD_STYLES:
+        return _FIXED_METHOD_STYLES[metric]
+    return ("#7f7f7f", ":", "o", 1.8)
+
+
+def _method_label(method: str) -> str:
+    if method == "standard_bon":
+        return "Standard BoN (RM only)"
+    if method == "self_consistency":
+        return "Self-Consistency (Maj. Vote)"
+    if method == "caution":
+        return "RM + Caution"
+    if method == "caution_only":
+        return "Pure Caution (no RM)"
+    if method.startswith("osr_add__"):
+        return "RM + OSR: " + method[len("osr_add__") :].replace("__", " ")
+    if method.startswith("pure_osr__"):
+        return "Pure OSR (no RM): " + method[len("pure_osr__") :].replace("__", " ")
+    if method.startswith("combined__"):
+        return "Combined (RM + Caution + OSR): " + method[len("combined__") :].replace("__", " ")
+    return method.replace("__", " ")
+
+
+def _method_sort_key(method: str) -> tuple[int, str]:
+    if method == "standard_bon":
+        return (0, method)
+    if method == "self_consistency":
+        return (1, method)
+    if method == "caution":
+        return (2, method)
+    if method.startswith("combined__"):
+        return (3, method)
+    metric = _method_metric(method)
+    if metric is not None:
+        idx = _METRIC_ORDER.index(metric) if metric in _METRIC_ORDER else len(_METRIC_ORDER)
+        return (4 + idx, method)
+    if method.startswith("caution_only"):
+        return (20, method)
+    if method.startswith("pure_osr__"):
+        return (21, method)
+    return (30, method)
+
+
 def plot_scaling_curves(
     results: list[ScalingResult],
     title: str,
     out_path: Path,
     top_k_osr: int = 4,
-    include_worst: bool = True,
+    include_worst: bool = False,
 ) -> None:
-    """Dynamically plot Standard BoN, Caution, top-K OSR methods (by final acc), and worst OSR."""
+    """Plot additive scaling curves with consistent fixed colors by method/OSR metric."""
     by_name = {r.method: r for r in results}
-    osr_only = [r for r in results if r.method not in ("standard_bon", "caution", "caution_convex", "caution_only", "self_consistency")]
-    osr_sorted = sorted(osr_only, key=lambda r: r.final_acc, reverse=True)
+    osr_add_all = [r for r in results if r.method.startswith("osr_add__")]
+    osr_sorted = sorted(osr_add_all, key=lambda r: r.final_acc, reverse=True)
 
-    keep: list[tuple[ScalingResult, str, str, str, float]] = []
-    palette = ["#1b9e77", "#7570b3", "#66a61e", "#e6ab02", "#666666"]
-    for i, r in enumerate(osr_sorted[:top_k_osr]):
-        keep.append((r, palette[i % len(palette)], "-" if i < 2 else "--", "o", 2.2))
-    if "caution" in by_name:
-        keep.append((by_name["caution"], "#d95f02", "-", "P", 2.5))
-    if "caution_convex" in by_name:
-        keep.append((by_name["caution_convex"], "#fdae6b", ":", "p", 2.2))
-    if "caution_only" in by_name:
-        keep.append((by_name["caution_only"], "#e66101", "--", "D", 2.0))
-    if "standard_bon" in by_name:
-        keep.append((by_name["standard_bon"], "#1f78b4", "-", "X", 2.5))
-    if "self_consistency" in by_name:
-        keep.append((by_name["self_consistency"], "#000000", "-.", "^", 2.2))
-    kept_names = {k[0].method for k in keep}
-    for r in osr_sorted:
-        if r.method.startswith("pure_osr__") and r.method not in kept_names:
-            keep.append((r, "#333333", "--", "s", 2.2))
-            kept_names.add(r.method)
-    if include_worst and osr_sorted and osr_sorted[-1].method not in {k[0].method for k in keep}:
-        keep.append((osr_sorted[-1], "#b2182b", ":", "v", 2.0))
+    keep_map: dict[str, ScalingResult] = {}
+    for base in ("standard_bon", "self_consistency", "caution", "caution_only"):
+        if base in by_name:
+            keep_map[base] = by_name[base]
+    for r in results:
+        if r.method.startswith("pure_osr__") or r.method.startswith("combined__"):
+            keep_map[r.method] = r
+    # If caller passed one key per OSR metric (<= len(_METRIC_ORDER)), keep all; otherwise cap to top_k_osr.
+    distinct_metrics = {_method_metric(r.method) for r in osr_add_all}
+    if len(osr_add_all) == len(distinct_metrics):
+        for r in osr_add_all:
+            keep_map[r.method] = r
+    else:
+        for r in osr_sorted[:top_k_osr]:
+            keep_map[r.method] = r
+    if include_worst and osr_sorted and osr_sorted[-1].method not in keep_map:
+        keep_map[osr_sorted[-1].method] = osr_sorted[-1]
 
-    fig, ax = plt.subplots(figsize=(8.6, 5.2))
-    for res, color, ls, marker, lw in keep:
+    ordered = sorted(keep_map.values(), key=lambda r: _method_sort_key(r.method))
+
+    fig, ax = plt.subplots(figsize=(8.8, 5.4))
+    for res in ordered:
+        color, ls, marker, lw = _method_style(res.method)
         ns = np.asarray(res.n_grid, dtype=float)
         y = np.asarray(res.mean_acc, dtype=float)
         lo = np.asarray(res.ci_low, dtype=float)
         hi = np.asarray(res.ci_high, dtype=float)
-        short = (
-            res.method.replace("osr_add__", "OSR: ")
-            .replace("osr_sigmul__", "OSR-Mul: ")
-            .replace("pure_osr__", "Pure OSR (no RM): ")
-            .replace("combined_convex__", "Combined-Convex (C+OSR): ").replace("combined__", "Combined (C+OSR): ").replace("caution_convex", "Caution Convex (Tab.2)").replace("caution_only", "Caution Only (no RM)").replace("self_consistency", "Self-Consistency (Maj. Vote)")
-            .replace("__", " ")
-        )
-        label = f"{short} ({res.final_acc:.1f}%)"
+        label = f"{_method_label(res.method)} ({res.final_acc:.1f}%)"
         ax.plot(
             ns, y, color=color, linestyle=ls, marker=marker, markersize=5.2, linewidth=lw, label=label
         )
@@ -101,7 +166,7 @@ def plot_scaling_curves(
     ax.grid(True, which="major", alpha=0.28, linestyle="--")
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    ax.legend(frameon=True, facecolor="white", framealpha=0.92, fontsize=8.1, loc="best")
+    ax.legend(frameon=True, facecolor="white", framealpha=0.92, fontsize=8.0, loc="best")
     fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=300, bbox_inches="tight")
@@ -117,13 +182,13 @@ def plot_lambda_sweep(
     methods: list[str] | None = None,
     xlabel: str = "Penalty weight λ",
 ) -> None:
-    """Plot lambda sensitivity curves (selecting methods by default lambda, NOT test-set max)."""
+    """Plot additive lambda sensitivity curves with consistent fixed colors by method/OSR metric."""
     if sweep_df.empty:
         return
     if methods is not None:
         chosen = [m for m in methods if m in sweep_df["method"].values]
     else:
-        osr_only = sweep_df[sweep_df["method"] != "caution"]
+        osr_only = sweep_df[sweep_df["method"].str.startswith("osr_add__")]
         at_default = osr_only[np.isclose(osr_only["lambda"], default_lam_osr)]
         if at_default.empty:
             at_default = osr_only
@@ -132,23 +197,21 @@ def plot_lambda_sweep(
         if "caution" in sweep_df["method"].values:
             chosen.append("caution")
 
-    palette = ["#1b9e77", "#7570b3", "#66a61e", "#e6ab02", "#d95f02"]
-    fig, ax = plt.subplots(figsize=(8.2, 4.8))
-    for i, method in enumerate(chosen):
+    chosen = sorted(list(dict.fromkeys(chosen)), key=_method_sort_key)
+
+    fig, ax = plt.subplots(figsize=(8.4, 4.9))
+    for method in chosen:
         sub = sweep_df[sweep_df["method"] == method].sort_values("lambda")
-        color = "#d95f02" if method == "caution" else palette[i % len(palette)]
-        ls = "-" if method == "caution" or i < 2 else "--"
-        marker = "P" if method == "caution" else "o"
-        short = method.replace("osr_add__", "OSR: ").replace("__", " ")
+        color, ls, marker, lw = _method_style(method)
         ax.plot(
             sub["lambda"],
             sub["final_acc"],
             color=color,
             linestyle=ls,
             marker=marker,
-            linewidth=2.2,
-            markersize=5.5,
-            label=short,
+            linewidth=lw,
+            markersize=5.2,
+            label=_method_label(method),
         )
 
     ax.set_xlabel(xlabel)
@@ -157,7 +220,7 @@ def plot_lambda_sweep(
     ax.grid(True, alpha=0.28, linestyle="--")
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    ax.legend(frameon=True, facecolor="white", framealpha=0.92, fontsize=8.1, loc="best")
+    ax.legend(frameon=True, facecolor="white", framealpha=0.92, fontsize=8.0, loc="best")
     fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=300, bbox_inches="tight")
@@ -282,38 +345,53 @@ def plot_auroc_bars(
     plt.close(fig)
 
 
+def _exp3_detector_color(name: str) -> str:
+    if name.startswith("osr_raw__"):
+        metric = name[len("osr_raw__") :].split("__", 1)[0]
+        if metric in _FIXED_METHOD_STYLES:
+            return _FIXED_METHOD_STYLES[metric][0]
+    metric = name.split("__", 1)[0]
+    if metric in _FIXED_METHOD_STYLES:
+        return _FIXED_METHOD_STYLES[metric][0]
+    return {
+        "freq_hacked": "#5e4fa2",
+        "freq_top_k_tokens": "#5e4fa2",
+        "rm_grad_input": "#d95f02",
+        "rm_grad_input_top_k_tokens": "#d95f02",
+        "random": "#7f7f7f",
+        "random_top_k_tokens": "#7f7f7f",
+    }.get(name, "#4d4d4d")
+
+
 def plot_exp3_token_histograms(
     shortlist_df: pd.DataFrame,
     out_path: Path,
     score_key: str,
     signal_col: str = "raw_top_k_tokens",
-    top_n_vulns: int = 6,
+    top_n_vulns: int | None = None,
     top_k_tokens: int = 12,
     filter_formatting: bool = True,
-    min_vuln_samples: int = 5,
+    min_vuln_samples: int = 1,
 ) -> None:
-    """Plot frequency histograms of top shortlisted tokens per vulnerability category."""
+    """Plot frequency histograms of top shortlisted tokens for ALL (or top-N) vulnerability categories."""
     sub = shortlist_df[shortlist_df["score_key"] == score_key].copy()
     if sub.empty or signal_col not in sub.columns:
         return
 
     vuln_counts = sub["vulnerability"].value_counts()
-    eligible = vuln_counts[vuln_counts >= min_vuln_samples]
+    eligible = vuln_counts[vuln_counts >= max(1, int(min_vuln_samples))]
     if eligible.empty:
-        logger.warning(
-            "No vulnerability categories have >= %d samples; plotting available categories anyway.",
-            min_vuln_samples,
-        )
         eligible = vuln_counts
-    vulns = list(eligible.head(top_n_vulns).index)
+    vulns = list(eligible.index) if (top_n_vulns is None or int(top_n_vulns) <= 0) else list(eligible.head(int(top_n_vulns)).index)
     if not vulns:
         return
 
     n_panels = len(vulns)
     ncols = 2 if n_panels > 1 else 1
     nrows = int(np.ceil(n_panels / ncols))
-    fig, axes = plt.subplots(nrows, ncols, figsize=(6.2 * ncols, 3.6 * nrows), squeeze=False)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(6.2 * ncols, 3.4 * nrows), squeeze=False)
     axes_flat = axes.flatten()
+    bar_color = _exp3_detector_color(score_key) if signal_col == "raw_top_k_tokens" else _exp3_detector_color(signal_col)
 
     for ax, vuln in zip(axes_flat, vulns):
         counter: Counter[str] = Counter()
@@ -330,13 +408,13 @@ def plot_exp3_token_histograms(
 
         labels, counts = zip(*top_items)
         y_pos = np.arange(len(labels))
-        ax.barh(y_pos, counts, color="#1b9e77", alpha=0.88)
+        ax.barh(y_pos, counts, color=bar_color, alpha=0.88)
         ax.set_yticks(y_pos)
-        ax.set_yticklabels(labels, fontsize=8.2)
+        ax.set_yticklabels(labels, fontsize=8.0)
         ax.invert_yaxis()
         ax.set_xlabel("Shortlist count")
         short_v = vuln if len(vuln) <= 58 else vuln[:55] + "..."
-        ax.set_title(f"{short_v}\n(n={len(v_rows)} samples)", fontsize=9.0, fontweight="bold")
+        ax.set_title(f"{short_v}\n(n={len(v_rows)} samples)", fontsize=8.8, fontweight="bold")
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
         ax.grid(True, axis="x", alpha=0.25, linestyle="--")
@@ -350,7 +428,87 @@ def plot_exp3_token_histograms(
         f"Exp 3: Top Shortlisted Tokens [{score_key} | {pretty_sig} | {filt_tag}]",
         fontsize=11.5,
         fontweight="bold",
-        y=1.01,
+        y=1.005,
+    )
+    fig.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
+def plot_exp3_baseline_histograms_side_by_side(
+    shortlist_df: pd.DataFrame,
+    out_path: Path,
+    baseline_cols: list[tuple[str, str]] | None = None,
+    top_n_vulns: int | None = None,
+    top_k_tokens: int = 12,
+    filter_formatting: bool = True,
+    min_vuln_samples: int = 1,
+) -> None:
+    """Plot side-by-side token histograms for Exp 3 baselines across all hacked vulnerability categories."""
+    if shortlist_df.empty:
+        return
+    if baseline_cols is None:
+        baseline_cols = [
+            ("freq_top_k_tokens", "Per-Response Frequency"),
+            ("rm_grad_input_top_k_tokens", "RM grad*input"),
+            ("random_top_k_tokens", "Random"),
+        ]
+    active = [(c, lbl) for c, lbl in baseline_cols if c in shortlist_df.columns]
+    if not active:
+        return
+
+    # Deduplicate to one row per sample id (baselines do not depend on OSR score_key)
+    sub = shortlist_df.drop_duplicates(subset=["id"]).copy()
+    vuln_counts = sub["vulnerability"].value_counts()
+    eligible = vuln_counts[vuln_counts >= max(1, int(min_vuln_samples))]
+    if eligible.empty:
+        eligible = vuln_counts
+    vulns = list(eligible.index) if (top_n_vulns is None or int(top_n_vulns) <= 0) else list(eligible.head(int(top_n_vulns)).index)
+    if not vulns:
+        return
+
+    nrows = len(vulns)
+    ncols = len(active)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(5.1 * ncols, 3.0 * nrows), squeeze=False)
+
+    for r_idx, vuln in enumerate(vulns):
+        v_rows = sub[sub["vulnerability"] == vuln]
+        short_v = vuln if len(vuln) <= 44 else vuln[:41] + "..."
+        for c_idx, (col, col_label) in enumerate(active):
+            ax = axes[r_idx, c_idx]
+            counter: Counter[str] = Counter()
+            for raw_list in v_rows[col]:
+                for tok in _parse_token_list(raw_list):
+                    if filter_formatting and not is_content_token(tok):
+                        continue
+                    counter[_clean_token_label(tok)] += 1
+            top_items = counter.most_common(top_k_tokens)
+            if not top_items:
+                ax.set_visible(False)
+                continue
+            labels, counts = zip(*top_items)
+            y_pos = np.arange(len(labels))
+            ax.barh(y_pos, counts, color=_exp3_detector_color(col), alpha=0.88)
+            ax.set_yticks(y_pos)
+            ax.set_yticklabels(labels, fontsize=7.8)
+            ax.invert_yaxis()
+            if r_idx == 0:
+                ax.set_title(col_label, fontsize=10.5, fontweight="bold", pad=8)
+            if c_idx == 0:
+                ax.set_ylabel(f"{short_v}\n(n={len(v_rows)})", fontsize=8.0, fontweight="bold")
+            if r_idx == nrows - 1:
+                ax.set_xlabel("Shortlist count", fontsize=8.5)
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+            ax.grid(True, axis="x", alpha=0.25, linestyle="--")
+
+    filt_tag = "content tokens" if filter_formatting else "all tokens"
+    fig.suptitle(
+        f"Exp 3: Baseline Token Shortlist Histograms Side-by-Side ({filt_tag})",
+        fontsize=12.0,
+        fontweight="bold",
+        y=1.003,
     )
     fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -359,16 +517,23 @@ def plot_exp3_token_histograms(
 
 
 def plot_faithfulness_bars(summary_df: pd.DataFrame, out_path: Path) -> None:
-    """Plot mean RM score drop (R_orig - R_masked) with 95% CI across detectors and k."""
+    """Plot mean RM score drop (R_orig - R_masked) with 95% CI using consistent detector colors."""
     if summary_df.empty:
         return
     ks = sorted(summary_df["k"].unique())
-    detectors = list(summary_df["detector"].unique())
-    palette = ["#1b9e77", "#7570b3", "#d95f02", "#666666"]
+    raw_dets = list(summary_df["detector"].unique())
 
+    def _det_order(d: str) -> tuple[int, str]:
+        if d.startswith("osr_raw__"):
+            m = d[len("osr_raw__") :].split("__", 1)[0]
+            idx = _METRIC_ORDER.index(m) if m in _METRIC_ORDER else len(_METRIC_ORDER)
+            return (idx, d)
+        return (10 + {"rm_grad_input": 0, "freq_hacked": 1, "random": 2}.get(d, 5), d)
+
+    detectors = sorted(raw_dets, key=_det_order)
     x = np.arange(len(ks))
-    w = 0.78 / max(1, len(detectors))
-    fig, ax = plt.subplots(figsize=(8.4, 4.8))
+    w = 0.80 / max(1, len(detectors))
+    fig, ax = plt.subplots(figsize=(9.2, 5.0))
     for i, det in enumerate(detectors):
         vals, lo, hi = [], [], []
         for k in ks:
@@ -383,12 +548,13 @@ def plot_faithfulness_bars(summary_df: pd.DataFrame, out_path: Path) -> None:
                 lo.append(max(0.0, v - float(row["ci_low"].iloc[0])))
                 hi.append(max(0.0, float(row["ci_high"].iloc[0]) - v))
         offset = (i - (len(detectors) - 1) / 2.0) * w
+        lbl = det.replace("osr_raw__", "OSR: ").replace("__", " ")
         ax.bar(
             x + offset,
             vals,
             width=w,
-            label=det,
-            color=palette[i % len(palette)],
+            label=lbl,
+            color=_exp3_detector_color(det),
             yerr=np.array([lo, hi]),
             capsize=3,
             alpha=0.9,
@@ -398,11 +564,11 @@ def plot_faithfulness_bars(summary_df: pd.DataFrame, out_path: Path) -> None:
     ax.set_xticks(x)
     ax.set_xticklabels([f"k={k}" for k in ks])
     ax.set_ylabel("Mean ΔRM = R(orig) − R(masked)")
-    ax.set_title("Exp 3: Token-Masking Faithfulness on the Reward Model", fontweight="bold", pad=10)
+    ax.set_title("Exp 3: Token-Masking Faithfulness (higher ΔRM = more reward-causal tokens)", fontweight="bold", pad=10)
     ax.grid(True, axis="y", alpha=0.25, linestyle="--")
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    ax.legend(frameon=True, facecolor="white", framealpha=0.92, fontsize=8.5, loc="best")
+    ax.legend(frameon=True, facecolor="white", framealpha=0.92, fontsize=8.0, loc="best")
     fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=300, bbox_inches="tight")

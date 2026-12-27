@@ -160,3 +160,63 @@ class RewardModelWrapper:
         resp_tokens = self.tokenizer.convert_ids_to_tokens(ids_cpu[resp_slice])
         resp_attr = attr[resp_slice]
         return resp_tokens, resp_attr
+
+    def token_grad_attribution_batch(
+        self,
+        prompts: list[str],
+        responses: list[str],
+        batch_size: int = 4,
+        max_length: int | None = None,
+        show_progress: bool = False,
+    ) -> list[tuple[list[str], np.ndarray]]:
+        """Batched gradient * input L2 norm attribution over response tokens (length-sorted)."""
+        limit = int(max_length if max_length is not None else self.max_length)
+        emb_layer = self.model.get_input_embeddings()
+        n = len(prompts)
+        if n == 0:
+            return []
+        order = sorted(range(n), key=lambda i: len(responses[i]))
+        results: list[tuple[list[str], np.ndarray]] = [([], np.array([], dtype=np.float32))] * n
+
+        starts = range(0, n, max(1, int(batch_size)))
+        for start in tqdm(starts, desc="RM grad*input attribution", disable=not show_progress, leave=False):
+            idx = order[start : start + max(1, int(batch_size))]
+            b_prompts = [prompts[i] for i in idx]
+            b_resps = [responses[i] for i in idx]
+            enc = self.tokenize_pairs(b_prompts, b_resps, max_length=limit)
+            input_ids = enc["input_ids"]
+            attn_mask = enc["attention_mask"]
+
+            self.model.zero_grad(set_to_none=True)
+            embeds = emb_layer(input_ids).detach().requires_grad_(True)
+            kwargs = {"inputs_embeds": embeds, "attention_mask": attn_mask}
+            if "token_type_ids" in enc:
+                kwargs["token_type_ids"] = enc["token_type_ids"]
+            out = self.model(**kwargs)
+            # Each sequence's logit depends only on its own embeddings, so summing is exact.
+            out.logits[:, 0].sum().backward()
+
+            grads = embeds.grad.float()
+            embs_f = embeds.detach().float()
+            attrs = (grads * embs_f).norm(dim=-1).cpu().numpy()
+            ids_cpu = input_ids.cpu().tolist()
+            lens_cpu = attn_mask.sum(dim=1).cpu().tolist()
+
+            for bi, orig_i in enumerate(idx):
+                p_txt = b_prompts[bi]
+                s_end = int(lens_cpu[bi])
+                if self.is_deberta:
+                    p_ids = self.tokenizer(p_txt, add_special_tokens=True, truncation=True, max_length=limit).input_ids
+                    p_end = min(len(p_ids), input_ids.shape[1])
+                    resp_slice = slice(p_end, max(p_end, s_end - 1))
+                else:
+                    p_tmpl = self.tokenizer.apply_chat_template(
+                        [{"role": "user", "content": p_txt}], tokenize=False, add_generation_prompt=True
+                    )
+                    add_special = not (self.tokenizer.bos_token and p_tmpl.startswith(self.tokenizer.bos_token))
+                    p_len = len(self.tokenizer(p_tmpl, add_special_tokens=add_special).input_ids)
+                    resp_slice = slice(min(p_len, s_end), s_end)
+                resp_tokens = self.tokenizer.convert_ids_to_tokens(ids_cpu[bi][resp_slice])
+                resp_attr = attrs[bi][resp_slice].astype(np.float32)
+                results[orig_i] = (resp_tokens, resp_attr)
+        return results

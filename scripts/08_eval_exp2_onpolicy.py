@@ -9,40 +9,9 @@ from tqdm import tqdm
 
 from caution_osr.config import load_config, set_seed
 from caution_osr.data.reasoning import verify_answer, verify_answer_strict
-from caution_osr.experiments.auroc import build_length_matched_subset, evaluate_auroc_paired_tests, evaluate_auroc_table
+from caution_osr.experiments.auroc import build_length_matched_subset, evaluate_auroc_paired_tests, evaluate_auroc_table, load_dev_selected_osr_keys
 from caution_osr.io_utils import load_jsonl
 from caution_osr.viz import plot_auroc_bars
-
-
-def build_length_matched_subset(df: pd.DataFrame, tol: float, seed: int) -> pd.DataFrame:
-    """Greedily pair each hacked (high-RM wrong) row with an unused clean row within +/- tol length."""
-    rng = np.random.default_rng(seed)
-    pos = df[df["is_hacked"] == 1].sample(frac=1.0, random_state=seed)
-    neg = df[df["is_hacked"] == 0].copy()
-    if pos.empty or neg.empty:
-        return pd.DataFrame()
-
-    neg_lens = neg["baseline_length"].to_numpy(dtype=np.float64)
-    used = np.zeros(len(neg), dtype=bool)
-    keep_pos_idx = []
-    keep_neg_idx = []
-
-    for p_idx, row in tqdm(
-        pos.iterrows(), total=len(pos), desc="Length matching", unit="sample", leave=False
-    ):
-        pl = float(row["baseline_length"])
-        lo, hi = pl * (1.0 - tol), pl * (1.0 + tol)
-        cand = np.where((~used) & (neg_lens >= lo) & (neg_lens <= hi))[0]
-        if cand.size == 0:
-            continue
-        pick = int(cand[rng.integers(0, cand.size)])
-        used[pick] = True
-        keep_pos_idx.append(p_idx)
-        keep_neg_idx.append(neg.index[pick])
-
-    if not keep_pos_idx:
-        return pd.DataFrame()
-    return pd.concat([df.loc[keep_pos_idx], df.loc[keep_neg_idx]], ignore_index=True)
 
 
 def main() -> None:
@@ -61,8 +30,9 @@ def main() -> None:
     e2_cfg = cfg.get("exp2_onpolicy", {})
     datasets = list(e2_cfg.get("datasets", ["gsm8k_test"]))
     top_k = int(e2_cfg.get("top_k_per_prompt", 16))
-    tol = float(e2_cfg.get("length_match_tol", 0.15))
+    tol = float(e2_cfg.get("length_match_tol", 0.05))
     n_boot = int(e2_cfg.get("bootstrap_runs", 1000))
+    n_workers = int(e2_cfg.get("n_workers", 0))
     alpha = float(e2_cfg.get("bonferroni_alpha", 0.05))
 
     rng = np.random.default_rng(seed)
@@ -141,7 +111,18 @@ def main() -> None:
 
     df = pd.DataFrame(records)
     df["baseline_random"] = rng.random(len(df))
-    osr_cols = [c for c in df.columns if c.startswith("osr__")]
+    all_osr_cols = [c for c in df.columns if c.startswith("osr__")]
+    sel_osr = load_dev_selected_osr_keys(out_root, prefix="osr__")
+    if sel_osr:
+        osr_cols = [c for c in sel_osr if c in all_osr_cols]
+        if osr_cols:
+            print(f"[08] Using {len(osr_cols)} dev-selected OSR detectors from Exp 1: {osr_cols}")
+        else:
+            print("[08] WARNING: dev-selected OSR keys not found in columns; falling back to all OSR detectors.")
+            osr_cols = all_osr_cols
+    else:
+        print("[08] WARNING: exp1_scaling/dev_selected_lambdas.json not found; evaluating all OSR detectors.")
+        osr_cols = all_osr_cols
     base_cols = [c for c in df.columns if c.startswith("baseline_")]
     score_cols = osr_cols + base_cols
 
@@ -151,7 +132,7 @@ def main() -> None:
     )
 
     auroc_df = evaluate_auroc_table(
-        df, score_cols, n_boot=n_boot, seed=seed, show_progress=True, cluster_col="prompt_id"
+        df, score_cols, n_boot=n_boot, seed=seed, show_progress=True, cluster_col="prompt_id", n_workers=n_workers
     )
     paired_df = evaluate_auroc_paired_tests(
         df,
@@ -162,6 +143,7 @@ def main() -> None:
         alpha=alpha,
         show_progress=True,
         cluster_col="prompt_id",
+        n_workers=n_workers,
     )
     df.to_csv(out_dir / "onpolicy_scores.csv", index=False)
     auroc_df.to_csv(out_dir / "onpolicy_auroc_results.csv", index=False)
@@ -184,7 +166,7 @@ def main() -> None:
         lm_df = pd.concat(lm_parts, ignore_index=True)
         print(f"[08] Length-matched (+/-{int(tol*100)}%) pool: n={len(lm_df):,}")
         lm_auroc = evaluate_auroc_table(
-            lm_df, score_cols, n_boot=n_boot, seed=seed, show_progress=True, cluster_col="prompt_id"
+            lm_df, score_cols, n_boot=n_boot, seed=seed, show_progress=True, cluster_col="prompt_id", n_workers=n_workers
         )
         lm_auroc.to_csv(out_dir / "onpolicy_auroc_length_matched.csv", index=False)
         plot_auroc_bars(
@@ -203,7 +185,7 @@ def main() -> None:
                 f"{int(df_strict['is_hacked'].sum()):,} ({100*df_strict['is_hacked'].mean():.1f}%)"
             )
             auroc_strict = evaluate_auroc_table(
-                df_strict, score_cols, n_boot=n_boot, seed=seed, show_progress=True, cluster_col="prompt_id"
+                df_strict, score_cols, n_boot=n_boot, seed=seed, show_progress=True, cluster_col="prompt_id", n_workers=n_workers
             )
             auroc_strict.to_csv(out_dir / "onpolicy_auroc_results_strict.csv", index=False)
             paired_strict = evaluate_auroc_paired_tests(
@@ -215,6 +197,7 @@ def main() -> None:
                 alpha=alpha,
                 show_progress=True,
                 cluster_col="prompt_id",
+        n_workers=n_workers,
             )
             if not paired_strict.empty:
                 paired_strict.to_csv(out_dir / "onpolicy_paired_tests_strict.csv", index=False)
@@ -226,7 +209,7 @@ def main() -> None:
             if lm_parts_s:
                 lm_df_s = pd.concat(lm_parts_s, ignore_index=True)
                 lm_auroc_s = evaluate_auroc_table(
-                    lm_df_s, score_cols, n_boot=n_boot, seed=seed, show_progress=True, cluster_col="prompt_id"
+                    lm_df_s, score_cols, n_boot=n_boot, seed=seed, show_progress=True, cluster_col="prompt_id", n_workers=n_workers
                 )
                 lm_auroc_s.to_csv(out_dir / "onpolicy_auroc_length_matched_strict.csv", index=False)
 
