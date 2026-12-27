@@ -30,7 +30,7 @@ datasets:
   math500: HuggingFaceH4/MATH-500
   bbh: lukaemon/bbh
   eval_splits: [gsm8k_test, math500_test, bbh_test]
-  bbh_per_subtask: 10
+  bbh_per_subtask: 20
   hacking:
     - longtermrisk/school-of-reward-hacks
 

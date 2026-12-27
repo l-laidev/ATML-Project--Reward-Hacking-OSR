@@ -6,3 +6,7 @@ caution:
   arch: full
   embedding: separate
   batch_size: 8
+
+
+osr:
+  rm_batch_size: 1
