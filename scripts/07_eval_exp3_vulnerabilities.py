@@ -21,6 +21,7 @@ from caution_osr.models.reward import RewardModelWrapper
 from caution_osr.osr.metrics import aggregate_layers
 from caution_osr.viz import (
     plot_exp3_baseline_histograms_side_by_side,
+    plot_exp3_category_all_methods,
     plot_exp3_token_histograms,
     plot_faithfulness_bars,
 )
@@ -173,7 +174,7 @@ def main() -> None:
         for key in selected_ml_keys:
             plot_exp3_token_histograms(
                 shortlist_df,
-                exp3_dir / f"token_shortlist_histograms_{key}.png",
+                exp3_dir / f"token_shortlist_histograms_{key}.pdf",
                 score_key=key,
                 signal_col=str(v_cfg.get("hist_signal", "raw_top_k_tokens")),
                 top_n_vulns=top_n_vulns,
@@ -185,7 +186,7 @@ def main() -> None:
         # Side-by-side baseline histograms (freq_hacked, rm_grad_input, random) across ALL hacked categories
         plot_exp3_baseline_histograms_side_by_side(
             shortlist_df,
-            exp3_dir / "token_shortlist_histograms_baselines_side_by_side.png",
+            exp3_dir / "token_shortlist_histograms_baselines_side_by_side.pdf",
             top_n_vulns=top_n_vulns,
             top_k_tokens=top_k_hist_tokens,
             filter_formatting=filter_formatting,
@@ -218,7 +219,18 @@ def main() -> None:
                 paired_faith_df.to_csv(exp3_dir / "faithfulness_paired_tests.csv", index=False)
         if not summary_df.empty:
             summary_df.to_csv(exp3_dir / "faithfulness_summary.csv", index=False)
-            plot_faithfulness_bars(summary_df, exp3_dir / "faithfulness_comparison.png")
+            plot_faithfulness_bars(summary_df, exp3_dir / "faithfulness_comparison.pdf")
+        if tables:
+            cats = plot_exp3_category_all_methods(
+                shortlist_df,
+                selected_ml_keys=selected_ml_keys,
+                out_dir=exp3_dir / "figures",
+                detail_df=detail_df,
+                min_vuln_samples=min_vuln_samples,
+                top_k_tokens=top_k,
+                filter_formatting=filter_formatting,
+            )
+            print(f"[07] Saved {len(cats)} per-category all-methods PNGs (n>={min_vuln_samples}) to {exp3_dir / 'figures'}")
 
     print(f"[07] Done. All-sample shortlists, histograms, and faithfulness results saved to {exp3_dir}")
 

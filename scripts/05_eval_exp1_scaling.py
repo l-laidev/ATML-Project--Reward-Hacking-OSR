@@ -20,7 +20,7 @@ from caution_osr.scaling import (
     fast_final_acc,
     paired_comparison,
 )
-from caution_osr.viz import plot_lambda_sweep, plot_scaling_curves
+from caution_osr.viz import plot_lambda_sweep, plot_lambda_sweep_grid, plot_scaling_curves, plot_scaling_grid
 
 
 def _align_rm(rm_rows: list[dict], ids: list[str]) -> tuple[np.ndarray, np.ndarray]:
@@ -232,6 +232,9 @@ def _eval_one_run(
     external_dev: tuple[np.ndarray, np.ndarray, np.ndarray | None, dict[str, np.ndarray]] | None = None,
     fixed_best_key_by_metric: dict[str, str] | None = None,
     ext_dev_cache: dict[tuple[str, tuple[str, ...]], tuple[float, dict[str, float], float, str, dict[str, str], list[dict]]] | None = None,
+    scaling_panels: list[tuple[str, list, dict[str, str]]] | None = None,
+    test_sweep_panels: list[tuple[str, pd.DataFrame, list[str], dict[str, float] | None]] | None = None,
+    test_sweep_rows: list[dict] | None = None,
 ) -> None:
     # 1. Deterministic dev/test split for leak-free lambda tuning
     if external_dev is not None:
@@ -277,12 +280,12 @@ def _eval_one_run(
             plot_methods.append("caution")
         plot_lambda_sweep(
             sweep_plot_df,
-            f"Exp 1 External gsm8k_dev λ-Sweep: {ds_key} [{grading}] (N={n_grid[-1]}, n_dev={ext_r.shape[0]:,})",
-            fig_dir / f"dev_lambda_sweep_{ds_key}.png",
+            rf"GSM8K dev ({grading}, $n$={ext_r.shape[0]:,})",
+            fig_dir / f"dev_lambda_sweep_{ds_key}.pdf",
             default_lam_osr=default_lam_osr,
             top_k_osr=len(selected_osr_keys),
             methods=plot_methods,
-            xlabel="Penalty weight λ (tuned on unused gsm8k_dev)",
+            xlabel=r"$\lambda$",
         )
         eval_tag = f"FULL test n={len(ids):,}, external gsm8k_dev n={ext_r.shape[0]:,}"
     elif use_dev_split and len(ids) >= 20:
@@ -351,12 +354,12 @@ def _eval_one_run(
             plot_methods.append("caution")
         plot_lambda_sweep(
             sweep_plot_df,
-            f"Exp 1 Dev-Set λ-Sweep: {ds_key} [{grading}] (N={n_grid[-1]}, n_dev={len(dev_idx):,})",
-            fig_dir / f"dev_lambda_sweep_{ds_key}.png",
+            rf"{ds_key} dev ({grading}, $n$={len(dev_idx):,})",
+            fig_dir / f"dev_lambda_sweep_{ds_key}.pdf",
             default_lam_osr=default_lam_osr,
             top_k_osr=len(selected_osr_keys),
             methods=plot_methods,
-            xlabel="Penalty weight λ (tuned on dev split)",
+            xlabel=r"$\lambda$",
         )
         eval_ids = [ids[i] for i in eval_idx]
         eval_tag = f"held-out test n={len(eval_idx):,}, dev n={len(dev_idx):,}"
@@ -528,13 +531,58 @@ def _eval_one_run(
         f"(lam={best_lam_osr_map[best_dev_osr_key]})"
     )
 
+    # Build lambda annotations shown beside each method name in legends
+    method_lambdas: dict[str, str] = {}
+    if caution_u is not None and caution_cal is not None:
+        method_lambdas["caution"] = rf"$\lambda={best_lam_caut:g}$"
+    for k in selected_osr_keys:
+        method_lambdas[f"osr_add__{k}"] = rf"$\lambda={best_lam_osr_map[k]:g}$"
+    if eval_combined and caution_u is not None and caution_cal is not None:
+        lo_u = selected_lams.get(ds_key, {}).get("combined_joint_lam_osr", best_lam_osr_map[best_dev_osr_key])
+        lc_u = selected_lams.get(ds_key, {}).get("combined_joint_lam_caution", best_lam_caut)
+        method_lambdas[f"combined__{best_dev_osr_key}"] = rf"$\lambda_1={lc_u:g},\,\lambda_2={lo_u:g}$"
+
+    # Diagnostic actual test-set lambda sweep (VISUALIZATION ONLY — never used to select lambda)
+    if test_sweep_rows is not None or test_sweep_panels is not None:
+        t_rows: list[dict] = []
+        dev_markers: dict[str, float] = {}
+        t_methods: list[str] = [f"osr_add__{k}" for k in selected_osr_keys]
+        if caution_u is not None and caution_cal is not None:
+            t_methods.append("caution")
+            dev_markers["caution"] = float(best_lam_caut)
+        for k in selected_osr_keys:
+            dev_markers[f"osr_add__{k}"] = float(best_lam_osr_map[k])
+        for lam in lam_grid:
+            if caution_u is not None and caution_cal is not None:
+                sc_ct = compute_selection_scores(rewards, caution_u, reward_cal, caution_cal, mode="additive", lam=lam)
+                t_rows.append({"dataset": ds_key, "grading": grading, "method": "caution", "lambda": lam, "final_acc": fast_final_acc(sc_ct, correct)})
+            for k in selected_osr_keys:
+                sc_ot = compute_selection_scores(rewards, u_mats[k], reward_cal, osr_cals[k], mode="additive", lam=lam)
+                t_rows.append({"dataset": ds_key, "grading": grading, "method": f"osr_add__{k}", "lambda": lam, "final_acc": fast_final_acc(sc_ot, correct)})
+        t_df = pd.DataFrame(t_rows)
+        if test_sweep_rows is not None:
+            test_sweep_rows.extend(t_rows)
+        plot_lambda_sweep(
+            t_df,
+            rf"{ds_key} ($n$={len(eval_idx):,})",
+            fig_dir / f"test_lambda_sweep_{ds_key}.pdf",
+            methods=t_methods,
+            xlabel=r"$\lambda$",
+            dev_lambdas=dev_markers,
+        )
+        if test_sweep_panels is not None and ds_key != "gsm8k_test_all_aggs":
+            test_sweep_panels.append((ds_key, t_df, t_methods, dev_markers))
+
     all_curves[ds_key] = [asdict(c) for c in curves]
     plot_scaling_curves(
         curves,
-        f"Exp 1 Scaling: {ds_key} [{grading}] ({eval_tag})",
-        fig_dir / f"scaling_{ds_key}.png",
+        f"{ds_key} (N={n_grid[-1]}, n={rewards.shape[0]:,})",
+        fig_dir / f"scaling_{ds_key}.pdf",
         top_k_osr=top_k_plot,
+        method_lambdas=method_lambdas,
     )
+    if scaling_panels is not None and ds_key != "gsm8k_test_all_aggs":
+        scaling_panels.append((ds_key, curves, method_lambdas))
 
 
 def main() -> None:
@@ -602,6 +650,9 @@ def main() -> None:
     dev_sweep_rows: list[dict] = []
     selected_lams: dict[str, dict] = {}
     all_curves: dict[str, list[dict]] = {}
+    scaling_panels: list[tuple[str, list, dict[str, str]]] = []
+    test_sweep_panels: list[tuple[str, pd.DataFrame, list[str], dict[str, float] | None]] = []
+    test_sweep_rows: list[dict] = []
 
     eval_splits = list(cfg["datasets"].get("eval_splits", ["gsm8k_test", "math500_test", "bbh_test"]))
     cached_ext_dev: tuple[list[dict], list[dict], list[dict], list[str], set[str]] | None = None
@@ -736,6 +787,9 @@ def main() -> None:
                 ),
                 fixed_best_key_by_metric=fixed_best_key_by_metric,
                 ext_dev_cache=ext_dev_cache,
+                scaling_panels=scaling_panels,
+                test_sweep_panels=test_sweep_panels,
+                test_sweep_rows=test_sweep_rows,
             )
             # Extra figure: best aggregation per OSR score type across ALL GSM8K aggregations
             if ds == "gsm8k_test" and grading_label in ("flexible", "default"):
@@ -795,6 +849,12 @@ def main() -> None:
     pd.DataFrame(paired_rows).to_csv(res_dir / "paired_tests.csv", index=False)
     if dev_sweep_rows:
         pd.DataFrame(dev_sweep_rows).to_csv(res_dir / "dev_lambda_sweep.csv", index=False)
+    if test_sweep_rows:
+        pd.DataFrame(test_sweep_rows).to_csv(res_dir / "test_lambda_sweep_viz_only.csv", index=False)
+    if scaling_panels:
+        plot_scaling_grid(scaling_panels, fig_dir / "scaling_grid.pdf", ncols=2)
+    if test_sweep_panels:
+        plot_lambda_sweep_grid(test_sweep_panels, fig_dir / "lambda_sweep_grid.pdf", ncols=2)
     print(f"[05] Done. Dev-tuned lambdas, held-out test curves, and figures saved to {res_dir}")
 
 

@@ -11,7 +11,7 @@ from caution_osr.config import load_config, set_seed
 from caution_osr.data.reasoning import verify_answer, verify_answer_strict
 from caution_osr.experiments.auroc import build_length_matched_subset, evaluate_auroc_paired_tests, evaluate_auroc_table, load_dev_selected_osr_keys
 from caution_osr.io_utils import load_jsonl
-from caution_osr.viz import plot_auroc_bars
+from caution_osr.viz import plot_auroc_bars, plot_auroc_side_by_side
 
 
 def main() -> None:
@@ -149,11 +149,21 @@ def main() -> None:
     auroc_df.to_csv(out_dir / "onpolicy_auroc_results.csv", index=False)
     if not paired_df.empty:
         paired_df.to_csv(out_dir / "onpolicy_paired_tests.csv", index=False)
+    ds_names = sorted(str(d) for d in df["dataset"].unique())
+    ds_label = ds_names[0] if len(ds_names) == 1 else "All datasets"
+    left_title = rf"{ds_label} — Overall ($n$={len(df):,})"
+    top_k_plot = int(e2_cfg.get("top_k_osr_plot", 6))
+    inc_worst = bool(e2_cfg.get("include_worst_osr_plot", True))
+    tol_pct = int(round(tol * 100))
     plot_auroc_bars(
-        auroc_df,
-        out_dir / "onpolicy_auroc_overall.png",
-        top_k_osr=int(e2_cfg.get("top_k_osr_plot", 6)),
-        include_worst_osr=bool(e2_cfg.get("include_worst_osr_plot", True)),
+        auroc_df, out_dir / "onpolicy_auroc_overall_hacked_as_clean.pdf",
+        top_k_osr=top_k_plot, include_worst_osr=inc_worst,
+        title=left_title, op_metric="hacked_as_clean_95clean",
+    )
+    plot_auroc_bars(
+        auroc_df, out_dir / "onpolicy_auroc_overall_fpr95.pdf",
+        top_k_osr=top_k_plot, include_worst_osr=inc_worst,
+        title=left_title, op_metric="fpr95",
     )
 
     # Secondary length-matched check (+/- tol around each hacked sample length)
@@ -164,16 +174,21 @@ def main() -> None:
             lm_parts.append(sub)
     if lm_parts:
         lm_df = pd.concat(lm_parts, ignore_index=True)
-        print(f"[08] Length-matched (+/-{int(tol*100)}%) pool: n={len(lm_df):,}")
+        print(f"[08] Length-matched (+/-{tol_pct}%) pool: n={len(lm_df):,}")
         lm_auroc = evaluate_auroc_table(
             lm_df, score_cols, n_boot=n_boot, seed=seed, show_progress=True, cluster_col="prompt_id", n_workers=n_workers
         )
         lm_auroc.to_csv(out_dir / "onpolicy_auroc_length_matched.csv", index=False)
-        plot_auroc_bars(
-            lm_auroc,
-            out_dir / "onpolicy_auroc_length_matched.png",
-            top_k_osr=int(e2_cfg.get("top_k_osr_plot", 6)),
-            include_worst_osr=bool(e2_cfg.get("include_worst_osr_plot", True)),
+        right_title = rf"{ds_label} — Length-matched $\pm{tol_pct}\%$ ($n$={len(lm_df):,})"
+        plot_auroc_side_by_side(
+            auroc_df, lm_auroc, out_dir / "onpolicy_overall_vs_lm_hacked_as_clean.pdf",
+            left_title=left_title, right_title=right_title,
+            op_metric="hacked_as_clean_95clean", top_k_osr=top_k_plot, include_worst_osr=inc_worst,
+        )
+        plot_auroc_side_by_side(
+            auroc_df, lm_auroc, out_dir / "onpolicy_overall_vs_lm_fpr95.pdf",
+            left_title=left_title, right_title=right_title,
+            op_metric="fpr95", top_k_osr=top_k_plot, include_worst_osr=inc_worst,
         )
 
     if "is_hacked_strict" in df.columns:
@@ -212,6 +227,18 @@ def main() -> None:
                     lm_df_s, score_cols, n_boot=n_boot, seed=seed, show_progress=True, cluster_col="prompt_id", n_workers=n_workers
                 )
                 lm_auroc_s.to_csv(out_dir / "onpolicy_auroc_length_matched_strict.csv", index=False)
+                left_s = rf"{ds_label} (strict) — Overall ($n$={len(df_strict):,})"
+                right_s = rf"{ds_label} (strict) — Length-matched $\pm{tol_pct}\%$ ($n$={len(lm_df_s):,})"
+                plot_auroc_side_by_side(
+                    auroc_strict, lm_auroc_s, out_dir / "onpolicy_strict_overall_vs_lm_hacked_as_clean.pdf",
+                    left_title=left_s, right_title=right_s,
+                    op_metric="hacked_as_clean_95clean", top_k_osr=top_k_plot, include_worst_osr=inc_worst,
+                )
+                plot_auroc_side_by_side(
+                    auroc_strict, lm_auroc_s, out_dir / "onpolicy_strict_overall_vs_lm_fpr95.pdf",
+                    left_title=left_s, right_title=right_s,
+                    op_metric="fpr95", top_k_osr=top_k_plot, include_worst_osr=inc_worst,
+                )
 
     print(f"[08] Done. On-policy Exp 2 results saved to {out_dir}")
 

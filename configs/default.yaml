@@ -109,9 +109,9 @@ exp3_vulnerability:
   hist_signal: raw_top_k_tokens               # raw_top_k_tokens | freq_top_k_tokens (data-independent)
   hist_score_key: msp__last_layer             # fallback
   filter_formatting_tokens: true
-  min_vuln_samples: 1                         # include all
+  min_vuln_samples: 20
   top_n_vulns: null                           # null = plot all categories
-  top_k_hist_tokens: 12
+  top_k_hist_tokens: 5
   faithfulness:
     enabled: true
     max_hacked_samples: null                  # null = all samples

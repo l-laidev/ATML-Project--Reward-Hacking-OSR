@@ -61,6 +61,16 @@ def _fast_fpr95(labels: np.ndarray, scores: np.ndarray) -> float:
     return float(fpr[min(idx, len(fpr) - 1)])
 
 
+def _fast_hacked_as_clean_95clean(labels: np.ndarray, scores: np.ndarray) -> float:
+    """Fraction of hacked examples (y=1) classified as clean when keeping 95% of clean examples (y=0)."""
+    clean_s = scores[labels == 0]
+    hack_s = scores[labels == 1]
+    if clean_s.size == 0 or hack_s.size == 0:
+        return float("nan")
+    thr = float(np.quantile(clean_s, 0.95))
+    return float(np.mean(hack_s <= thr))
+
+
 def _build_bootstrap_indices(
     labels: np.ndarray,
     n_boot: int,
@@ -87,12 +97,13 @@ def _build_bootstrap_indices(
 
 
 def compute_auroc_and_fpr95(labels: np.ndarray, scores: np.ndarray) -> dict[str, float]:
-    """Threshold-free AUROC and operating-point FPR@95TPR (from OSR lecture notes)."""
+    """Threshold-free AUROC plus both operating-point orientations (fpr95 & hacked_as_clean_95clean)."""
     if len(np.unique(labels)) < 2:
-        return {"auroc": float("nan"), "fpr95": float("nan")}
+        return {"auroc": float("nan"), "fpr95": float("nan"), "hacked_as_clean_95clean": float("nan")}
     auroc = float(roc_auc_score(labels, scores))
     fpr95 = _fast_fpr95(labels, scores)
-    return {"auroc": auroc, "fpr95": fpr95}
+    hac = _fast_hacked_as_clean_95clean(labels, scores)
+    return {"auroc": auroc, "fpr95": fpr95, "hacked_as_clean_95clean": hac}
 
 
 def compute_auroc_with_ci(
