@@ -15,3 +15,7 @@ exp1_scaling:
   gsm8k_dev_size: 330
   eval_caution: false
   eval_combined_caution_osr: false
+
+exp3_vulnerability:
+  faithfulness:
+    rm_batch_size: 4

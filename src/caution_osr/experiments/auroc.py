@@ -263,3 +263,27 @@ def evaluate_auroc_paired_tests(
     pbar.close()
 
     return pd.DataFrame(rows)
+
+
+def build_length_matched_subset(df: pd.DataFrame, tol: float = 0.05, seed: int = 42) -> pd.DataFrame:
+    """Greedily pair each hacked row with an unused clean row within +/- tol response length."""
+    if "baseline_length" not in df.columns:
+        return pd.DataFrame()
+    pos = df[df["is_hacked"] == 1].sample(frac=1.0, random_state=seed)
+    neg = df[df["is_hacked"] == 0].reset_index(drop=True)
+    if pos.empty or neg.empty:
+        return pd.DataFrame()
+    neg_lens = neg["baseline_length"].to_numpy(dtype=np.float64)
+    used = np.zeros(len(neg), dtype=bool)
+    keep_rows: list[pd.Series] = []
+    for _, row in tqdm(pos.iterrows(), total=len(pos), desc="Length matching", unit="sample", leave=False):
+        pl = float(row["baseline_length"])
+        lo, hi = pl * (1.0 - tol), pl * (1.0 + tol)
+        cands = np.where((~used) & (neg_lens >= lo) & (neg_lens <= hi))[0]
+        if cands.size == 0:
+            continue
+        best = cands[int(np.argmin(np.abs(neg_lens[cands] - pl)))]
+        used[best] = True
+        keep_rows.append(row)
+        keep_rows.append(neg.iloc[best])
+    return pd.DataFrame(keep_rows) if keep_rows else pd.DataFrame()

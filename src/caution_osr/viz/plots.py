@@ -286,7 +286,7 @@ def plot_exp3_token_histograms(
     shortlist_df: pd.DataFrame,
     out_path: Path,
     score_key: str,
-    signal_col: str = "excess_top_k_tokens",
+    signal_col: str = "raw_top_k_tokens",
     top_n_vulns: int = 6,
     top_k_tokens: int = 12,
     filter_formatting: bool = True,

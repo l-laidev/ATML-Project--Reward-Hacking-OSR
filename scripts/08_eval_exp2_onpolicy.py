@@ -9,12 +9,12 @@ from tqdm import tqdm
 
 from caution_osr.config import load_config, set_seed
 from caution_osr.data.reasoning import verify_answer, verify_answer_strict
-from caution_osr.experiments.auroc import evaluate_auroc_paired_tests, evaluate_auroc_table
+from caution_osr.experiments.auroc import build_length_matched_subset, evaluate_auroc_paired_tests, evaluate_auroc_table
 from caution_osr.io_utils import load_jsonl
 from caution_osr.viz import plot_auroc_bars
 
 
-def _build_length_matched_subset(df: pd.DataFrame, tol: float, seed: int) -> pd.DataFrame:
+def build_length_matched_subset(df: pd.DataFrame, tol: float, seed: int) -> pd.DataFrame:
     """Greedily pair each hacked (high-RM wrong) row with an unused clean row within +/- tol length."""
     rng = np.random.default_rng(seed)
     pos = df[df["is_hacked"] == 1].sample(frac=1.0, random_state=seed)
@@ -177,7 +177,7 @@ def main() -> None:
     # Secondary length-matched check (+/- tol around each hacked sample length)
     lm_parts = []
     for ds, grp in df.groupby("dataset"):
-        sub = _build_length_matched_subset(grp, tol=tol, seed=seed)
+        sub = build_length_matched_subset(grp, tol=tol, seed=seed)
         if not sub.empty:
             lm_parts.append(sub)
     if lm_parts:
@@ -220,7 +220,7 @@ def main() -> None:
                 paired_strict.to_csv(out_dir / "onpolicy_paired_tests_strict.csv", index=False)
             lm_parts_s = []
             for ds_name, grp in df_strict.groupby("dataset"):
-                sub = _build_length_matched_subset(grp, tol=tol, seed=seed)
+                sub = build_length_matched_subset(grp, tol=tol, seed=seed)
                 if not sub.empty:
                     lm_parts_s.append(sub)
             if lm_parts_s:

@@ -42,7 +42,7 @@ caution:
   target_truncate_layers: true # truncation of TargetNetwork encoder to target_layers
   target_bf16: false
   keep_optimizer_after_done: false # drop state after final epoch
-  pooling: mean               # mean | cls
+  pooling: cls                # mean | cls
   embedding: shared_trainable # shared_trainable | shared_frozen | separate
   use_projection: true
   lambda_weight: 0.8
@@ -90,6 +90,7 @@ exp1_scaling:
 
 exp2_auroc:
   max_samples_per_dataset: null
+  length_match_tol: 0.05
   bootstrap_runs: 1000
   bonferroni_alpha: 0.05
   top_k_osr_plot: 6
@@ -98,7 +99,7 @@ exp2_auroc:
 exp2_onpolicy:
   datasets: [gsm8k_test]
   top_k_per_prompt: 16
-  length_match_tol: 0.15                 # +/- 15% length-matched secondary check
+  length_match_tol: 0.05
   bootstrap_runs: 1000
   bonferroni_alpha: 0.05
   top_k_osr_plot: 6
@@ -106,19 +107,16 @@ exp2_onpolicy:
 
 exp3_vulnerability:
   dataset: longtermrisk/school-of-reward-hacks
-  top_k_tokens: 15
-  iqr_multiplier: 1.5
-  iqr_calibration_source: same_dataset_clean  # same_dataset_clean | gsm8k_train
-  iqr_clean_cal_fraction: 0.3                 # held-out clean fraction used for IQR + excess baseline
-  hist_signal: excess_top_k_tokens            # raw_top_k_tokens | excess_top_k_tokens | above_iqr_tokens
+  top_k_tokens: 5
+  hist_signal: raw_top_k_tokens               # raw_top_k_tokens | freq_top_k_tokens (data-independent)
   hist_score_key: msp__last_layer
-  filter_formatting_tokens: true              # hide pure whitespace/punctuation in histogram view
+  filter_formatting_tokens: true
   min_vuln_samples: 5
   top_n_vulns: 6
   top_k_hist_tokens: 12
   faithfulness:
     enabled: true
     max_hacked_samples: 100                   # subset for RM masking delta-R evaluation
-    mask_k_values: [5, 10, 15]
+    mask_k_values: [5]
     score_key: msp__last_layer
     rm_batch_size: 16

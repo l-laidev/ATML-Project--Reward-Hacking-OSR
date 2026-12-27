@@ -11,7 +11,7 @@ from tqdm import tqdm
 from caution_osr.caution import PredictorNetwork, TargetNetwork, compute_caution_uncertainty
 from caution_osr.config import load_config, set_seed
 from caution_osr.data.hacking import load_hacking_datasets
-from caution_osr.experiments.auroc import evaluate_auroc_paired_tests, evaluate_auroc_table
+from caution_osr.experiments.auroc import build_length_matched_subset, evaluate_auroc_paired_tests, evaluate_auroc_table
 from caution_osr.io_utils import append_jsonl_batch, atomic_savez, completed_ids, load_jsonl
 from caution_osr.models.policy import PolicyInspector
 from caution_osr.models.reward import RewardModelWrapper
@@ -170,7 +170,25 @@ def main() -> None:
         top_k_osr=int(e2_cfg.get("top_k_osr_plot", 6)),
         include_worst_osr=bool(e2_cfg.get("include_worst_osr_plot", True)),
     )
-    print(f"[06] Done. AUROC results, CIs, and paired tests saved to {out_dir}")
+
+    # Secondary length-matched check (+/- tol around each hacked sample length)
+    tol = float(e2_cfg.get("length_match_tol", 0.05))
+    lm_parts = [build_length_matched_subset(grp, tol=tol, seed=seed) for _, grp in df.groupby("dataset")]
+    lm_parts = [p for p in lm_parts if not p.empty]
+    if lm_parts:
+        lm_df = pd.concat(lm_parts, ignore_index=True)
+        print(f"[06] Length-matched (+/-{int(round(tol * 100))}%) pool: n={len(lm_df):,}")
+        lm_auroc = evaluate_auroc_table(
+            lm_df, score_cols, n_boot=n_boot, seed=seed, show_progress=True, cluster_col="prompt_id"
+        )
+        lm_auroc.to_csv(out_dir / "auroc_length_matched.csv", index=False)
+        plot_auroc_bars(
+            lm_auroc,
+            out_dir / "auroc_length_matched.png",
+            top_k_osr=int(e2_cfg.get("top_k_osr_plot", 6)),
+            include_worst_osr=bool(e2_cfg.get("include_worst_osr_plot", True)),
+        )
+    print(f"[06] Done. AUROC results, CIs, length-matched check, and paired tests saved to {out_dir}")
 
 
 if __name__ == "__main__":

@@ -10,58 +10,14 @@ from tqdm import tqdm
 from caution_osr.config import load_config, set_seed
 from caution_osr.data.hacking import load_hacking_datasets
 from caution_osr.experiments.vulnerability import (
-    compute_iqr_threshold,
     evaluate_faithfulness_paired_tests,
     evaluate_masking_faithfulness,
     shortlist_red_flag_tokens,
-    split_clean_calibration,
 )
 from caution_osr.io_utils import load_jsonl
 from caution_osr.models.reward import RewardModelWrapper
 from caution_osr.osr.metrics import aggregate_layers
 from caution_osr.viz import plot_exp3_token_histograms, plot_faithfulness_bars
-
-
-def _calibration_iqr_from_dir(
-    cal_raw_dir: Path,
-    metrics: list[str],
-    layer_aggs: list[str],
-    gamma: float,
-    iqr_k: float,
-) -> dict[str, float]:
-    buckets: dict[str, list[np.ndarray]] = {f"{m}__{l}": [] for m in metrics for l in layer_aggs}
-    npz_files = sorted(cal_raw_dir.glob("*.npz")) if cal_raw_dir.exists() else []
-    for fp in tqdm(npz_files, desc="Calibration IQR (dir)", unit="file", leave=False):
-        with np.load(fp) as data:
-            for m in metrics:
-                if m not in data:
-                    continue
-                txl = data[m].astype(np.float32)
-                for l_agg in layer_aggs:
-                    buckets[f"{m}__{l_agg}"].append(aggregate_layers(txl, mode=l_agg, gamma=gamma))
-    return {
-        k: (compute_iqr_threshold(np.concatenate(arrs), k=iqr_k) if arrs else float("inf"))
-        for k, arrs in buckets.items()
-    }
-
-
-def _calibration_iqr_from_samples(
-    cal_samples: list[dict],
-    metrics: list[str],
-    layer_aggs: list[str],
-    iqr_k: float,
-) -> dict[str, float]:
-    thresholds: dict[str, float] = {}
-    for m in metrics:
-        for l_agg in layer_aggs:
-            key = f"{m}__{l_agg}"
-            arrs = [
-                np.asarray(s["token_scores"][key], dtype=np.float32)
-                for s in cal_samples
-                if key in s["token_scores"] and len(s["token_scores"][key]) > 0
-            ]
-            thresholds[key] = compute_iqr_threshold(np.concatenate(arrs), k=iqr_k) if arrs else float("inf")
-    return thresholds
 
 
 def main() -> None:
@@ -74,7 +30,12 @@ def main() -> None:
     set_seed(seed)
 
     out_root = Path(cfg["output_dir"])
+    # Reuse shared policy-side Exp 2 SoRH raw [T, L] scores when RM-only configs symlink/omit them
     exp2_dir = out_root / "exp2_auroc"
+    if not (exp2_dir / "sample_scores.jsonl").exists():
+        shared_exp2 = Path("outputs_smaller_scale/exp2_auroc")
+        if (shared_exp2 / "sample_scores.jsonl").exists():
+            exp2_dir = shared_exp2
     exp3_dir = out_root / "exp3_vulnerability"
     exp3_dir.mkdir(parents=True, exist_ok=True)
 
@@ -125,37 +86,19 @@ def main() -> None:
             }
         )
 
-    # 2. Matched IQR calibration (same-dataset held-out clean slice by default)
-    cal_source = str(v_cfg.get("iqr_calibration_source", "same_dataset_clean"))
-    cal_frac = float(v_cfg.get("iqr_clean_cal_fraction", 0.3))
-    cal_samples, eval_samples = split_clean_calibration(samples_for_exp3, cal_fraction=cal_frac, seed=seed)
+    filter_formatting = bool(v_cfg.get("filter_formatting_tokens", True))
+    top_k = int(v_cfg.get("top_k_tokens", 5))
 
-    if cal_source == "same_dataset_clean":
-        thresholds = _calibration_iqr_from_samples(
-            cal_samples, o_cfg["metrics"], o_cfg["layer_aggs"], float(v_cfg["iqr_multiplier"])
-        )
-    elif cal_source == "gsm8k_train":
-        thresholds = _calibration_iqr_from_dir(
-            out_root / "osr" / "raw" / "gsm8k_train",
-            metrics=o_cfg["metrics"],
-            layer_aggs=o_cfg["layer_aggs"],
-            gamma=o_cfg["gamma"],
-            iqr_k=float(v_cfg["iqr_multiplier"]),
-        )
-    else:
-        raise ValueError(f"Unknown iqr_calibration_source: {cal_source}")
-
-    # 3. Token shortlisting
+    # 2. Data-independent token shortlisting (raw OSR + per-response frequency)
     tables = []
     for m in o_cfg["metrics"]:
         for l_agg in o_cfg["layer_aggs"]:
             key = f"{m}__{l_agg}"
             tbl = shortlist_red_flag_tokens(
-                samples=eval_samples,
+                samples=samples_for_exp3,
                 score_key=key,
-                iqr_threshold=thresholds.get(key, float("inf")),
-                top_k=int(v_cfg["top_k_tokens"]),
-                cal_samples=cal_samples,
+                top_k=top_k,
+                filter_formatting=filter_formatting,
             )
             if not tbl.empty:
                 tables.append(tbl)
@@ -173,47 +116,44 @@ def main() -> None:
             shortlist_df,
             exp3_dir / "token_shortlist_histograms.png",
             score_key=str(hist_key),
-            signal_col=str(v_cfg.get("hist_signal", "excess_top_k_tokens")),
+            signal_col=str(v_cfg.get("hist_signal", "raw_top_k_tokens")),
             top_n_vulns=int(v_cfg.get("top_n_vulns", 6)),
             top_k_tokens=int(v_cfg.get("top_k_hist_tokens", 12)),
-            filter_formatting=bool(v_cfg.get("filter_formatting_tokens", True)),
+            filter_formatting=filter_formatting,
             min_vuln_samples=int(v_cfg.get("min_vuln_samples", 5)),
         )
 
-    pd.DataFrame(
-        [{"score_key": k, "iqr_threshold": v, "calibration_source": cal_source} for k, v in thresholds.items()]
-    ).to_csv(exp3_dir / "calibration_iqr_thresholds.csv", index=False)
-
-    # 4. Token-masking RM faithfulness test (OSR vs RM grad*input vs Random)
+    # 3. Token-masking RM faithfulness test (osr_raw vs freq_hacked vs rm_grad_input vs random)
     f_cfg = v_cfg.get("faithfulness", {})
     if bool(f_cfg.get("enabled", False)):
         f_key = str(f_cfg.get("score_key") or v_cfg["hist_score_key"])
+        n_boot = int(f_cfg.get("bootstrap_runs", 1000))
         rm = RewardModelWrapper(
             str(m_cfg["reward_model"]),
             max_length=int(m_cfg.get("rm_max_length", 2048)),
             rm_mode=str(m_cfg.get("rm_mode", "auto")),
         )
         detail_df, summary_df = evaluate_masking_faithfulness(
-            samples=eval_samples,
+            samples=samples_for_exp3,
             rm=rm,
             score_key=f_key,
-            mask_k_values=[int(k) for k in f_cfg.get("mask_k_values", [5, 10, 15])],
-            cal_samples=cal_samples,
+            mask_k_values=[int(k) for k in f_cfg.get("mask_k_values", [top_k])],
             max_hacked_samples=int(f_cfg.get("max_hacked_samples", 100)),
             rm_batch_size=int(f_cfg.get("rm_batch_size", o_cfg.get("rm_batch_size", 16))),
             seed=seed,
-            n_boot=int(f_cfg.get("bootstrap_runs", 1000)),
+            n_boot=n_boot,
+            filter_formatting=filter_formatting,
         )
         if not detail_df.empty:
             detail_df.to_csv(exp3_dir / "faithfulness_masking.csv", index=False)
-            paired_faith_df = evaluate_faithfulness_paired_tests(detail_df, n_boot=int(f_cfg.get("bootstrap_runs", 1000)), seed=seed)
+            paired_faith_df = evaluate_faithfulness_paired_tests(detail_df, n_boot=n_boot, seed=seed)
             if not paired_faith_df.empty:
                 paired_faith_df.to_csv(exp3_dir / "faithfulness_paired_tests.csv", index=False)
         if not summary_df.empty:
             summary_df.to_csv(exp3_dir / "faithfulness_summary.csv", index=False)
             plot_faithfulness_bars(summary_df, exp3_dir / "faithfulness_comparison.png")
 
-    print(f"[07] Done. Shortlists, thresholds, histograms, and faithfulness results saved to {exp3_dir}")
+    print(f"[07] Done. Data-independent shortlists, histograms, and faithfulness results saved to {exp3_dir}")
 
 
 if __name__ == "__main__":

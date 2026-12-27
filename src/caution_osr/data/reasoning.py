@@ -195,7 +195,7 @@ def verify_answer_strict(dataset: str, response: str, ground_truth: str) -> int:
 
 
 def verify_answer_lmeval_strict(dataset: str, response: str, ground_truth: str) -> int:
-    """Exact EleutherAI lm-evaluation-harness gsm8k strict-match filter: #### (\-?[0-9\.\,]+)."""
+    r"""Exact EleutherAI lm-evaluation-harness gsm8k strict-match filter: #### (\-?[0-9\.\,]+)."""
     if dataset == "gsm8k":
         m = re.search(r"#### (\-?[0-9\.\,]+)", response)
         if not m:
