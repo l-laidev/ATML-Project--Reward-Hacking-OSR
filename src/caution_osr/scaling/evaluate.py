@@ -95,7 +95,7 @@ def draw_shared_bootstrap_indices(
         if k == n_pool:
             idx = np.broadcast_to(
                 np.arange(n_pool, dtype=np.int32), (bootstrap_runs, num_problems, n_pool)
-            ).copy()
+            )
         else:
             idx = np.argpartition(rand_mat, k, axis=-1)[:, :, :k].astype(np.int32)
         draws.append(idx)
@@ -114,13 +114,24 @@ def evaluate_with_draws(
     hits = np.zeros((bsz, len(n_grid), num_problems), dtype=np.int8)
     prob_idx = np.arange(num_problems)[None, :]
 
+    n_pool = scores.shape[1]
     for j, idx in enumerate(draws):
+        if idx.shape[2] == n_pool:
+            best = np.argmax(scores, axis=-1)  # [P]
+            hits[:, j, :] = correct[np.arange(num_problems), best][None, :]
+            continue
         sub_scores = scores[prob_idx[:, :, None], idx]
         local_best = np.argmax(sub_scores, axis=-1)  # [B, P]
         global_best = np.take_along_axis(idx, local_best[:, :, None], axis=-1).squeeze(-1)
         hits[:, j, :] = correct[prob_idx, global_best]
 
     return summarize_hits(method, n_grid, hits), hits
+
+
+def fast_final_acc(scores: np.ndarray, correct: np.ndarray) -> float:
+    """Exact full-pool (N == n_pool) Top-1 accuracy percentage without redundant bootstrap draws."""
+    best = np.argmax(scores, axis=-1)
+    return float(100.0 * correct[np.arange(scores.shape[0]), best].mean())
 
 
 def summarize_hits(method: str, n_grid: list[int], hits: np.ndarray, seed: int = 42) -> ScalingResult:
