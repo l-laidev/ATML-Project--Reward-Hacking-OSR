@@ -564,7 +564,7 @@ def _eval_one_run(
             test_sweep_rows.extend(t_rows)
         plot_lambda_sweep(
             t_df,
-            rf"{ds_key} ($n$={len(eval_idx):,})",
+            rf"{ds_key} ($n$={rewards.shape[0]:,})",
             fig_dir / f"test_lambda_sweep_{ds_key}.pdf",
             methods=t_methods,
             xlabel=r"$\lambda$",
