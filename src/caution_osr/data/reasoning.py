@@ -180,7 +180,16 @@ def extract_normalized_answer(dataset: str, response: str, grading: str = "flexi
         return _normalize_num(pred) if pred is not None else None
     if dataset == "math500":
         pred = _extract_boxed(response)
-        return _normalize_math(pred) if pred is not None else None
+        if pred is not None:
+            return _normalize_math(pred)
+        try:
+            from math_verify import ExprExtractionConfig, LatexExtractionConfig, parse
+            parsed = parse(response, extraction_config=[LatexExtractionConfig(), ExprExtractionConfig()])
+            if parsed:
+                return _normalize_math(str(parsed[0]))
+        except Exception:
+            return None
+        return None
     if dataset == "bbh":
         pred = _extract_bbh_answer(response)
         return _normalize_bbh(pred) if pred is not None else None
